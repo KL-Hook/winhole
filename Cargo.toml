@@ -1,0 +1,15 @@
+[package]
+name = "winhole"
+version = "0.1.0"
+edition = "2024"
+description = "Cuts a see-through circular hole into the window under the cursor"
+
+[[bin]]
+name = "winhole"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"
+strip = true
