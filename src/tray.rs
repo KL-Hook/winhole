@@ -10,6 +10,10 @@ pub enum Action {
     ToggleAutoFollow,
     ToggleVirtual,
     ClearPortals,
+    Hotkey(usize),
+    Stats,
+    Layout(bool),
+    EditConfig,
     Exit,
 }
 
@@ -153,7 +157,7 @@ impl Tray {
         unsafe {
             let instance = GetModuleHandleW(null());
             let wc = WndClassW {
-                style: 0,
+                style: 8, // CS_DBLCLKS
                 procedure: wndproc,
                 class_extra: 0,
                 window_extra: 8,
@@ -256,6 +260,7 @@ fn notify(hwnd: isize, operation: u32) -> bool {
 }
 
 fn popup(hwnd: isize) -> Option<Action> {
+    const HOTKEY_BASE: usize = 100;
     const MF_CHECKED: u32 = 0x08;
     const MF_GRAYED: u32 = 0x01;
     const MF_SEPARATOR: u32 = 0x0800;
@@ -303,7 +308,27 @@ fn popup(hwnd: isize) -> Option<Action> {
         );
         let clear = if status & FIXED == 0 { MF_GRAYED } else { 0 };
         AppendMenuW(menu, clear, 4, wide("清除所有固定孔").as_ptr());
+        let shortcuts = super::win::shortcut_labels();
+        // 开孔、截图、窗口管理、传送门；退出沿用原菜单项。
+        for group in [&[1, 2, 3, 5, 6][..], &[7, 13], &[8, 9, 10], &[11, 12]] {
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            for &id in group {
+                let Some((_, title)) = shortcuts.iter().find(|(key, _)| *key == id) else {
+                    continue;
+                };
+                let mut label = title.clone();
+                if matches!(id, 1 | 5 | 8 | 9 | 10 | 11 | 12) {
+                    let pos = label.find('\t').unwrap_or(label.len());
+                    label.insert_str(pos, "（2 秒后）");
+                }
+                AppendMenuW(menu, 0, HOTKEY_BASE + id, wide(&label).as_ptr());
+            }
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, 0, 9, wide("保存当前布局").as_ptr());
+        AppendMenuW(menu, 0, 10, wide("恢复已保存布局").as_ptr());
+        AppendMenuW(menu, 0, 11, wide("性能统计").as_ptr());
+        AppendMenuW(menu, 0, 8, wide("编辑配置").as_ptr());
         AppendMenuW(menu, 0, 3, wide("退出").as_ptr());
         SetForegroundWindow(hwnd);
         let command = TrackPopupMenu(
@@ -326,6 +351,10 @@ fn popup(hwnd: isize) -> Option<Action> {
             5 => Some(Action::ToggleEraser),
             6 => Some(Action::ToggleAutoFollow),
             7 => Some(Action::ToggleVirtual),
+            11 => Some(Action::Stats),
+            9 | 10 => Some(Action::Layout(command == 9)),
+            8 => Some(Action::EditConfig),
+            cmd if cmd > HOTKEY_BASE as i32 => Some(Action::Hotkey(cmd as usize - HOTKEY_BASE)),
             _ => None,
         }
     }
@@ -348,7 +377,7 @@ pub(crate) fn set_tabs(hwnd: isize, sources: &[isize], active: isize) {
             let label = format!("{mark}{} {}", i + 1, title.replace('&', "&&"));
             AppendMenuW(menu, 0, i + 1, wide(&label).as_ptr());
         }
-        AppendMenuW(menu, 0, 0xffff, wide("关闭当前页").as_ptr());
+        AppendMenuW(menu, 0, 0xffff, wide("取出当前窗口").as_ptr());
         let old = GetMenu(hwnd);
         if SetMenu(hwnd, menu) == 0 {
             DestroyMenu(menu);
@@ -358,13 +387,17 @@ pub(crate) fn set_tabs(hwnd: isize, sources: &[isize], active: isize) {
     }
 }
 
-pub(crate) fn create_live(selector: bool, [x, y, w, h]: [i32; 4]) -> isize {
+pub(crate) fn create_live(selector: bool, gate: bool, [x, y, w, h]: [i32; 4]) -> isize {
     unsafe {
         let hwnd = CreateWindowExW(
             if selector { 0x0008_0088 } else { 8 },
             wide("WinHole.Tray").as_ptr(),
             wide("WinHole · 活体截图").as_ptr(),
-            if selector { 0x8000_0000 } else { 0x00cf_0000 },
+            if selector || gate {
+                0x8000_0000
+            } else {
+                0x00cf_0000
+            },
             x,
             y,
             w,

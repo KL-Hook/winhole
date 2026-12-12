@@ -24,11 +24,165 @@ mod tray;
 
 #[cfg(any(windows, test))]
 mod config {
+    use std::{
+        fs,
+        io::{ErrorKind, Write},
+        path::{Path, PathBuf},
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct LayoutRow {
+        pub kind: i32,
+        pub source: isize,
+        pub marker: isize,
+        pub bounds: [i32; 4],
+        pub initial: [i32; 4],
+        pub crop: [i32; 4],
+    }
+
+    impl LayoutRow {
+        pub fn encode(self) -> String {
+            let mut line = format!("{} {} {}", self.kind, self.source, self.marker);
+            for n in self.bounds.into_iter().chain(self.initial).chain(self.crop) {
+                line.push_str(&format!(" {n}"));
+            }
+            line.push('\n');
+            line
+        }
+        pub fn decode(text: &str) -> Option<Vec<Self>> {
+            let mut lines = text.lines();
+            if lines.next()? != "WinHole-1" {
+                return None;
+            }
+            let mut rows = Vec::new();
+            for line in lines {
+                let mut fields = line.split_ascii_whitespace();
+                let kind = fields.next()?.parse().ok()?;
+                let source = fields.next()?.parse().ok()?;
+                let marker = fields.next()?.parse().ok()?;
+                let mut next = || fields.next()?.parse::<i32>().ok();
+                let mut rect = || Some([next()?, next()?, next()?, next()?]);
+                let bounds = rect()?;
+                let initial = rect()?;
+                let crop = rect()?;
+                let [x, y, w, h] = bounds;
+                let valid = |[l, t, r, b]: [i32; 4]| l >= 0 && t >= 0 && r > l && b > t;
+                if fields.next().is_some()
+                    || !matches!(kind, 0..=7)
+                    || source == 0
+                    || marker < 0
+                    || (marker == 0 && kind > 2)
+                    || x.unsigned_abs() > 1000000
+                    || y.unsigned_abs() > 1000000
+                    || !(1..=32768).contains(&w)
+                    || !(1..=32768).contains(&h)
+                    || !valid(initial)
+                    || !valid(crop)
+                    || rows.len() >= 256
+                {
+                    return None;
+                }
+                rows.push(Self {
+                    kind,
+                    source,
+                    marker,
+                    bounds,
+                    initial,
+                    crop,
+                });
+            }
+            (!rows.is_empty()).then_some(rows)
+        }
+    }
+
+    #[test]
+    fn layout_round_trip_and_invalid_data() {
+        let row = LayoutRow {
+            kind: 1,
+            source: 123,
+            marker: 45,
+            bounds: [-1500, 80, 200, 200],
+            initial: [0, 0, i32::MAX, i32::MAX],
+            crop: [25, 30, 100, 160],
+        };
+        let text = format!("WinHole-1\n{}", row.encode());
+        assert_eq!(LayoutRow::decode(&text), Some(vec![row]));
+        for bad in [
+            text.replace("200 200", "0 200"),
+            text.replace("100 160", "10 160"),
+            text.replace("WinHole-1", "WinHole-2"),
+            format!("{text}1 2"),
+        ] {
+            assert!(LayoutRow::decode(&bad).is_none());
+        }
+    }
+
+    pub fn refresh_ms(active: bool, idle_ms: u128) -> u32 {
+        if !active {
+            250
+        } else if idle_ms >= 1500 {
+            80
+        } else {
+            16
+        }
+    }
+    pub fn retry_ms(failures: u8) -> Option<u64> {
+        [250, 500, 1000].get(failures as usize).copied()
+    }
+    #[test]
+    fn refresh_policy() {
+        assert_eq!(refresh_ms(false, 0), 250);
+        assert_eq!(refresh_ms(true, 1500), 80);
+        assert_eq!(refresh_ms(true, 0), 16);
+    }
+    #[test]
+    fn bounded_recovery() {
+        assert_eq!(
+            (0..5).map(retry_ms).collect::<Vec<_>>(),
+            [Some(250), Some(500), Some(1000), None, None]
+        );
+    }
+
     pub const MAX_RADIUS: i32 = 8192;
+    const CTRL: u32 = 2;
+    const SHIFT: u32 = 4;
+    const MODIFIERS: [(&str, u32); 3] = [("Ctrl", CTRL), ("Alt", 1), ("Shift", SHIFT)];
+
+    // 与 HOTKEY id - 1 对齐。
+    const NAMES: [&str; 13] = [
+        "toggle",
+        "invert",
+        "pause",
+        "exit",
+        "portal",
+        "undo",
+        "live",
+        "bag",
+        "game",
+        "pocket",
+        "gate",
+        "copy-gate",
+        "desktop",
+    ];
+    pub const LABELS: [&str; 13] = [
+        "开孔开关",
+        "反色",
+        "暂停/恢复",
+        "退出/取消",
+        "固定开孔",
+        "撤销固定孔",
+        "活体截图",
+        "窗口背包",
+        "游戏小窗",
+        "口袋窗口",
+        "空间传送门",
+        "复制传送门",
+        "桌面框选",
+    ];
 
     #[derive(Debug, PartialEq, Eq)]
     pub struct Config {
-        pub keys: [u32; 4],
+        pub keys: [(u32, u32); 13],
         pub radius: i32,
         pub step: i32,
     }
@@ -36,7 +190,21 @@ mod config {
     impl Default for Config {
         fn default() -> Self {
             Self {
-                keys: [0x70, 0x71, 0x72, 0x1B],
+                keys: [
+                    (0, 0x70),
+                    (0, 0x71),
+                    (0, 0x72),
+                    (0, 0x1B),
+                    (0, 0x73),
+                    (SHIFT, 0x73),
+                    (0, 0x74),
+                    (0, 0x75),
+                    (0, 0x76),
+                    (0, 0x77),
+                    (0, 0x78),
+                    (SHIFT, 0x78),
+                    (SHIFT, 0x74),
+                ],
                 radius: 105,
                 step: 25,
             }
@@ -44,55 +212,265 @@ mod config {
     }
 
     impl Config {
+        pub fn load(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
+            Self::load_from(&config_path()?, args)
+        }
+
+        fn load_from(path: &Path, args: impl IntoIterator<Item = String>) -> Result<Self, String> {
+            let text = match fs::read_to_string(path) {
+                Ok(text) => text,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Self::parse(args),
+                Err(e) => return Err(format!("读取 {} 失败：{e}", path.display())),
+            };
+            Self::merge(&text, args)
+        }
+
         pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
-            let mut args = args.into_iter();
+            Self::merge("", args)
+        }
+
+        fn merge(text: &str, args: impl IntoIterator<Item = String>) -> Result<Self, String> {
             let mut config = Self::default();
+            let mut explicit = [false; 13];
+            let mut set = |name: &str, value: &str| -> Result<(), String> {
+                if name == "radius" || name == "step" {
+                    let number = value
+                        .parse::<i32>()
+                        .ok()
+                        .filter(|n| (1..=MAX_RADIUS).contains(n))
+                        .ok_or_else(|| format!("{name} 必须是 1–{MAX_RADIUS} 的整数。"))?;
+                    if name == "radius" {
+                        config.radius = number;
+                    } else {
+                        config.step = number;
+                    }
+                } else {
+                    let i = NAMES
+                        .iter()
+                        .position(|&n| n == name)
+                        .ok_or_else(|| format!("未知配置项：{name}"))?;
+                    config.keys[i] = hotkey(value).ok_or_else(|| {
+                        format!(
+                            "{name} 快捷键无效，请使用 F1–F24 或 Esc，可搭配 Ctrl、Alt、Shift。"
+                        )
+                    })?;
+                    explicit[i] = true;
+                }
+                Ok(())
+            };
+            for (index, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+                let line = raw.split([';', '#']).next().unwrap_or_default().trim();
+                if line.is_empty() || line.eq_ignore_ascii_case("[WinHole]") {
+                    continue;
+                }
+                let n = index + 1;
+                let (name, value) = line
+                    .split_once('=')
+                    .ok_or_else(|| format!("winhole.ini 第 {n} 行：应为 名称=值。"))?;
+                set(&name.trim().to_ascii_lowercase(), value.trim())
+                    .map_err(|e| format!("winhole.ini 第 {n} 行：{e}"))?;
+            }
+            let mut args = args.into_iter();
             while let Some(option) = args.next() {
+                let name = option
+                    .strip_prefix("--")
+                    .ok_or_else(|| format!("不支持的启动参数：{option}"))?;
                 let value = args
                     .next()
                     .ok_or_else(|| format!("{option} 缺少参数值。"))?;
-                match option.as_str() {
-                    "--toggle" | "--invert" | "--pause" | "--exit" => {
-                        let slot = match option.as_str() {
-                            "--toggle" => 0,
-                            "--invert" => 1,
-                            "--pause" => 2,
-                            _ => 3,
-                        };
-                        config.keys[slot] = hotkey(&value).ok_or_else(|| {
-                            format!("{option} 的键值无效，请使用 F1–F24 或 Esc。")
-                        })?;
-                    }
-                    "--radius" | "--step" => {
-                        let number = value
-                            .parse::<i32>()
-                            .ok()
-                            .filter(|n| (1..=MAX_RADIUS).contains(n))
-                            .ok_or_else(|| format!("{option} 必须是 1–{MAX_RADIUS} 的整数。"))?;
-                        if option == "--radius" {
-                            config.radius = number;
-                        } else {
-                            config.step = number;
-                        }
-                    }
-                    _ => return Err(format!("不支持的启动参数：{option}")),
+                set(name, &value)?;
+            }
+            // 仅未配置的辅助动作让位，不调整显式绑定或前四个主键。
+            for i in 4..config.keys.len() {
+                if !explicit[i]
+                    && config
+                        .keys
+                        .iter()
+                        .enumerate()
+                        .any(|(j, key)| j != i && *key == config.keys[i])
+                {
+                    config.keys[i].0 |= CTRL;
                 }
             }
-            if (1..config.keys.len()).any(|i| config.keys[..i].contains(&config.keys[i])) {
-                return Err("四个快捷键不能重复。".into());
+            for (i, &key) in config.keys.iter().enumerate() {
+                if let Some(j) = config.keys[..i].iter().position(|&k| k == key) {
+                    return Err(format!(
+                        "{}和{}的快捷键重复：{}。",
+                        LABELS[j],
+                        LABELS[i],
+                        key_name(key)
+                    ));
+                }
             }
             Ok(config)
         }
     }
 
-    fn hotkey(value: &str) -> Option<u32> {
-        match value.trim().to_ascii_uppercase().as_str() {
-            "ESC" | "ESCAPE" => Some(0x1B),
+    fn hotkey(value: &str) -> Option<(u32, u32)> {
+        let mut parts = value.split('+').map(str::trim);
+        let vk = match parts.next_back()?.to_ascii_uppercase().as_str() {
+            "ESC" | "ESCAPE" => 0x1B,
             name => {
-                let n = name.strip_prefix('F')?.parse::<u8>().ok()?;
-                (1..=24).contains(&n).then(|| 0x6F + u32::from(n))
+                let n = name.strip_prefix('F')?.parse::<u32>().ok()?;
+                if !(1..=24).contains(&n) {
+                    return None;
+                }
+                0x6F + n
+            }
+        };
+        let mut mods = 0;
+        for part in parts {
+            let (_, bit) = MODIFIERS
+                .into_iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(part))?;
+            if mods & bit != 0 {
+                return None;
+            }
+            mods |= bit;
+        }
+        Some((mods, vk))
+    }
+
+    pub fn key_name((mods, vk): (u32, u32)) -> String {
+        let mut result = String::new();
+        for (name, bit) in MODIFIERS {
+            if mods & bit != 0 {
+                result.push_str(name);
+                result.push('+');
             }
         }
+        match vk {
+            0x1B => result.push_str("Esc"),
+            0x70..=0x87 => result.push_str(&format!("F{}", vk - 0x6F)),
+            _ => result.push('?'),
+        }
+        result
+    }
+
+    pub(super) fn config_path() -> Result<PathBuf, String> {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("WinHole").join("winhole.ini"))
+            .ok_or_else(|| "APPDATA 未设置或不是绝对路径。".into())
+    }
+
+    fn ensure_template(path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut file = match fs::File::create_new(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && path.is_file() => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        let defaults = Config::default();
+        let mut text = format!(
+            "\u{feff}; 请用 UTF-8 保存，重启 WinHole 生效。启动参数优先。\r\n\
+            ; 去掉行首分号以修改默认值。快捷键：F1–F24 或 Esc，可加 Ctrl、Alt、Shift，如 Ctrl+Alt+F10。\r\n\
+            ; 未指定的辅助快捷键冲突时会尝试加 Ctrl。\r\n[WinHole]\r\n\
+            ; 初始半径和滚轮步长（1–{MAX_RADIUS}）\r\n;radius={}\r\n;step={}\r\n",
+            defaults.radius, defaults.step
+        );
+        for (i, name) in NAMES.iter().enumerate() {
+            text.push_str(&format!(
+                ";{name}={} ; {}\r\n",
+                key_name(defaults.keys[i]),
+                LABELS[i]
+            ));
+        }
+        file.write_all(text.as_bytes())
+    }
+
+    #[cfg(windows)]
+    pub fn edit() -> Result<(), String> {
+        use std::os::windows::ffi::OsStringExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+        }
+        let path = config_path()?;
+        ensure_template(&path).map_err(|e| format!("创建 {} 失败：{e}", path.display()))?;
+        let mut buf = [0u16; 260];
+        // 使用系统目录绝对路径，不经 shell 或 PATH 查找。
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len == 0 || len >= buf.len() {
+            return Err("无法获取系统目录。".into());
+        }
+        let dir = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+        std::process::Command::new(dir.join("notepad.exe"))
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("启动记事本失败：{e}"))
+    }
+
+    pub fn desktop_crop([l, t, r, b]: [i32; 4], [x, y, u, v]: [i32; 4]) -> Option<[i32; 4]> {
+        if x.min(u) < l || x.max(u) > r || y.min(v) < t || y.max(v) > b {
+            return None;
+        }
+        Some([x.min(u) - l, y.min(v) - t, x.max(u) - l, y.max(v) - t])
+    }
+
+    // 相邻屏共用同一个取整后的边界，避免缩放时出现一像素缝隙。
+    pub fn screen_tile(
+        [l, t, r, b]: [i32; 4],
+        [x, y, u, v]: [i32; 4],
+        [a, c, d, e]: [i32; 4],
+    ) -> Option<([i32; 4], [i32; 4])> {
+        let (i, j, k, m) = (l.max(x), t.max(y), r.min(u), b.min(v));
+        if i >= k || j >= m || a >= d || c >= e {
+            return None;
+        }
+        let map = |offset: i32, span: i32, length: i32| {
+            ((i64::from(offset) * i64::from(length) + i64::from(span) / 2) / i64::from(span)) as i32
+        };
+        let dx = |p| a + map(p - x, u - x, d - a);
+        let dy = |p| c + map(p - y, v - y, e - c);
+        let dst = [dx(i), dy(j), dx(k), dy(m)];
+        (dst[0] < dst[2] && dst[1] < dst[3]).then_some(([i - l, j - t, k - l, m - t], dst))
+    }
+
+    #[test]
+    fn mixed_screens_share_scaled_edge() {
+        let crop = [-300, -50, 300, 350];
+        let dst = [10, 20, 311, 220];
+        assert_eq!(
+            screen_tile([-1920, -100, 0, 980], crop, dst),
+            Some(([1620, 50, 1920, 450], [10, 20, 161, 220]))
+        );
+        assert_eq!(
+            screen_tile([0, 0, 2560, 1440], crop, dst),
+            Some(([0, 0, 300, 350], [161, 45, 311, 220]))
+        );
+        assert_eq!(screen_tile([300, 0, 500, 500], crop, dst), None);
+    }
+    #[test]
+    fn stacked_screens_and_reverse_selection() {
+        let crop = desktop_crop([-100, -1080, 1920, 1080], [500, 100, 0, -200]).unwrap();
+        let dst = [0, 0, 250, 150];
+        assert_eq!(
+            screen_tile([0, 0, 1920, 1080], crop, dst),
+            Some(([100, 880, 600, 1080], [0, 0, 250, 100]))
+        );
+        assert_eq!(
+            screen_tile([100, 1080, 2020, 2160], crop, dst),
+            Some(([0, 0, 500, 100], [0, 100, 250, 150]))
+        );
+    }
+
+    #[test]
+    fn desktop_selection_uses_one_monitor() {
+        let left = [-1920, -100, 0, 980];
+        assert_eq!(
+            desktop_crop(left, [-50, 400, -1920, -100]),
+            Some([0, 0, 1870, 500])
+        );
+        assert_eq!(
+            desktop_crop(left, [-1920, -100, 0, 980]),
+            Some([0, 0, 1920, 1080])
+        );
+        assert_eq!(desktop_crop(left, [-100, 20, 50, 400]), None);
     }
 
     pub fn preview_fit(w: i32, h: i32, width: i32, height: i32) -> Option<[i32; 4]> {
@@ -105,6 +483,57 @@ mod config {
         let x = (width - dx) / 2;
         let y = (height - dy) / 2;
         Some([x, y, x + dx, y + dy])
+    }
+
+    pub fn viewport(
+        src: [i32; 4],
+        dst: [i32; 4],
+        bounds: [i32; 2],
+        anchor: [i32; 2],
+        delta: [i32; 2],
+        wheel: i16,
+    ) -> Option<[i32; 4]> {
+        let mut out = src;
+        let mut scale = 1.25_f64.powf(-f64::from(wheel) / 120.0);
+        for i in 0..2 {
+            let span = src[i + 2] - src[i];
+            if span <= 0 || span > bounds[i] || dst[i] >= dst[i + 2] {
+                return None;
+            }
+            scale = scale.min(bounds[i] as f64 / span as f64);
+        }
+        for i in 0..2 {
+            let length = src[i + 2] - src[i];
+            let size = (length as f64 * scale).round() as i32;
+            if size < 2 {
+                return None;
+            }
+            let offset = ((anchor[i] - dst[i]) as f64 * (length - size) as f64
+                - delta[i] as f64 * length as f64)
+                / (dst[i + 2] - dst[i]) as f64;
+            out[i] = (src[i] as f64 + offset)
+                .round()
+                .clamp(0., (bounds[i] - size) as f64) as i32;
+            out[i + 2] = out[i] + size;
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn zoom_at_pointer_and_pan_to_edge() {
+        let r = [0, 0, 800, 400];
+        let d = [0, 50, 400, 250];
+        let z = viewport(r, d, [800, 400], [100, 150], [0, 0], 120).unwrap();
+        assert_eq!(z, [40, 40, 680, 360]);
+        assert_eq!(
+            viewport(z, d, [800, 400], [100, 150], [0, 0], -120),
+            Some(r)
+        );
+        assert_eq!(
+            viewport(z, d, [800, 400], [100, 150], [-500, 500], 0),
+            Some([160, 0, 800, 320])
+        );
+        assert_eq!(viewport(r, [0; 4], [800, 400], [0; 2], [0; 2], 120), None);
     }
 
     // 使用半开矩形；右、下边界向上取整，避免缩放后漏掉边缘像素。
@@ -168,6 +597,36 @@ mod config {
         [x.clamp(left, right - w), y.clamp(top, bottom - h), w, h]
     }
 
+    pub fn pocket_slot([left, top, right, bottom]: [i32; 4], occupied: &[[i32; 4]]) -> [i32; 4] {
+        let x0 = (right - 208).max(left);
+        let y0 = (top + 16).min(bottom - 139).max(top);
+        for x in (left..=x0).rev().step_by(208) {
+            for y in (y0..=bottom - 139).step_by(155) {
+                if occupied
+                    .iter()
+                    .all(|&[l, t, r, b]| x >= r || x + 192 <= l || y >= b || y + 139 <= t)
+                {
+                    return [x, y, 192, 139];
+                }
+            }
+        }
+        [x0, y0, 192, 139]
+    }
+
+    #[test]
+    fn pocket_slots_wrap_on_negative_monitor() {
+        let screen = [-800, 0, 0, 300];
+        assert_eq!(pocket_slot(screen, &[]), [-208, 16, 192, 139]);
+        assert_eq!(
+            pocket_slot(screen, &[[-208, 16, -16, 155]]),
+            [-416, 16, 192, 139]
+        );
+        assert_eq!(
+            pocket_slot([0, 0, 800, 600], &[[592, 16, 784, 155]]),
+            [592, 171, 192, 139]
+        );
+    }
+
     #[test]
     fn pocket_preserves_nearest_corner() {
         let screen = [-1920, 0, 0, 1080];
@@ -183,6 +642,65 @@ mod config {
             pocket_bounds(screen, [-1930, -5, -1738, 134], true),
             [-1920, 0, 560, 346]
         );
+    }
+
+    pub fn gate_square([x, y, r, b]: [i32; 4]) -> [i32; 4] {
+        let side = (r - x).min(b - y);
+        let left = x + (r - x - side) / 2;
+        let top = y + (b - y - side) / 2;
+        [left, top, left + side, top + side]
+    }
+
+    #[test]
+    fn gate_maps_centered_crop() {
+        let crop = gate_square([100, 50, 1700, 950]);
+        assert_eq!(crop, [450, 50, 1350, 950]);
+        assert_eq!(
+            map_region(crop, [0, 0, 300, 300], [150, 150, 151, 151]),
+            Some([900, 500, 903, 503])
+        );
+        assert_eq!(gate_square([20, 30, 120, 231]), [20, 80, 120, 180]);
+    }
+
+    pub fn recovery_values(raw: [isize; 10]) -> Option<[i32; 10]> {
+        // 零表示缺失；窗口属性保存无符号位模式加一，保留负坐标。
+        if raw
+            .iter()
+            .any(|&v| v <= 0 || v as u64 > u32::MAX as u64 + 1)
+        {
+            return None;
+        }
+        let fields = raw.map(|v| (v - 1) as i32);
+        let [flags, show, _, _, _, _, l, t, r, b] = fields;
+        (matches!(show, 1..=3) && flags & !7 == 0 && r.checked_sub(l)? > 0 && b.checked_sub(t)? > 0)
+            .then_some(fields)
+    }
+
+    #[test]
+    fn recovery_requires_complete_valid_placement() {
+        let fields = [0, 3, -1, -1, 0, 0, -1920, -50, -500, 700];
+        let mut raw = fields.map(|v| v as u32 as isize + 1);
+        assert_eq!(recovery_values(raw), Some(fields));
+        raw[9] = raw[7];
+        assert_eq!(recovery_values(raw), None);
+        raw[9] = 701;
+        raw[0] = 0;
+        assert_eq!(recovery_values(raw), None);
+    }
+
+    pub fn mouse_coords(x: i32, y: i32) -> Option<isize> {
+        let x = i16::try_from(x).ok()? as u16;
+        let y = i16::try_from(y).ok()? as u16;
+        Some(((y as isize) << 16) | x as isize)
+    }
+
+    #[test]
+    fn signed_mouse_positions() {
+        for (x, y) in [(-1920, 120), (-8, -30), (32767, -32768)] {
+            let lp = mouse_coords(x, y).unwrap();
+            assert_eq!((lp as i16 as i32, (lp >> 16) as i16 as i32), (x, y));
+        }
+        assert_eq!(mouse_coords(32768, 0), None);
     }
 
     #[test]
@@ -249,11 +767,83 @@ mod config {
                     "--radius", "140", "--step", "10"
                 ]),
                 Ok(Config {
-                    keys: [0x87, 0x74, 0x75, 0x1B],
+                    keys: [
+                        (0, 0x87),
+                        (0, 0x74),
+                        (0, 0x75),
+                        (0, 0x1B),
+                        (0, 0x73),
+                        (4, 0x73),
+                        (2, 0x74),
+                        (2, 0x75),
+                        (0, 0x76),
+                        (0, 0x77),
+                        (0, 0x78),
+                        (4, 0x78),
+                        (4, 0x74),
+                    ],
                     radius: 140,
                     step: 10
                 })
             );
+        }
+
+        #[test]
+        fn all_bindings_and_modifiers() {
+            assert_eq!(
+                Config::default().keys.map(key_name),
+                [
+                    "F1", "F2", "F3", "Esc", "F4", "Shift+F4", "F5", "F6", "F7", "F8", "F9",
+                    "Shift+F9", "Shift+F5"
+                ]
+            );
+            for (i, name) in NAMES.iter().enumerate() {
+                let cfg = parse(&[&format!("--{name}"), " shift + ALT + ctrl + f24 "]).unwrap();
+                assert_eq!(cfg.keys[i], (7, 0x87));
+                assert_eq!(key_name(cfg.keys[i]), "Ctrl+Alt+Shift+F24");
+            }
+            assert_eq!(hotkey("Alt+Escape"), Some((1, 0x1B)));
+            for value in ["Ctrl+Ctrl+F1", "F0", "Ctrl++Esc", "Win+F1", "F1+F2", "Alt"] {
+                assert_eq!(hotkey(value), None);
+            }
+        }
+
+        #[test]
+        fn conflicts_after_overrides() {
+            assert!(parse(&["--invert", "F5", "--live", "F5"]).is_err());
+            assert!(parse(&["--invert", "F5", "--pause", "Ctrl+F5"]).is_err());
+            let cfg = Config::merge("invert=F1\nstep=1", ["--invert".into(), "F5".into()]).unwrap();
+            assert_eq!(cfg.keys[6], (2, 0x74));
+            assert_eq!(cfg.step, 1);
+            assert!(
+                Config::merge("; ok\nstep=0", [])
+                    .unwrap_err()
+                    .contains("第 2 行")
+            );
+        }
+
+        #[test]
+        fn file_defaults_template_and_cli_priority() {
+            let dir = std::env::temp_dir().join(format!("winhole-config-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("winhole.ini");
+            assert_eq!(Config::load_from(&path, []), Ok(Config::default()));
+            assert!(!path.exists());
+            ensure_template(&path).unwrap();
+            assert_eq!(
+                Config::load_from(&path, ["--invert".into(), "F5".into()]),
+                parse(&["--invert", "F5"])
+            );
+            let text = "\u{feff}[WinHole]\r\nradius = 123 ; 注释\ncopy-gate=Alt+Esc\ndesktop=F10";
+            fs::write(&path, text).unwrap();
+            ensure_template(&path).unwrap();
+            let cfg = Config::load_from(&path, ["--desktop".into(), "Ctrl+F11".into()]).unwrap();
+            assert_eq!(cfg.radius, 123);
+            assert_eq!(cfg.keys[11], (1, 0x1B));
+            assert_eq!(cfg.keys[12], (2, 0x7A));
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            fs::remove_file(path).unwrap();
+            fs::remove_dir(dir).unwrap();
         }
 
         #[test]
@@ -425,6 +1015,7 @@ mod eraser {
 
 #[cfg(windows)]
 mod win {
+    mod capture;
     pub(crate) mod live;
     use super::{
         config::{Config, resize, screen_to_region},
@@ -476,10 +1067,10 @@ mod win {
     const HOTKEY_BAG: usize = 8;
     const HOTKEY_GAME: usize = 9;
     const HOTKEY_POCKET: usize = 10;
-    const VK_F4: u32 = 0x73;
-    // F4 优先作为穿透键；若用户已把 F4 分配给原有动作，则改用 Ctrl+F4。
+    const HOTKEY_GATE: usize = 11;
+    const HOTKEY_COPY_GATE: usize = 12;
+    const HOTKEY_DESKTOP: usize = 13;
     const MOD_CONTROL: u32 = 2;
-    const MOD_SHIFT: u32 = 4;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -589,6 +1180,8 @@ mod win {
     unsafe extern "system" {
         fn CreateMutexW(attributes: *const (), owned: i32, name: *const u16) -> isize;
         fn GetLastError() -> u32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
         fn CloseHandle(handle: isize) -> i32;
         fn GetModuleHandleW(name: *const u16) -> isize;
     }
@@ -672,6 +1265,8 @@ mod win {
     }
 
     struct State {
+        pending_action: Option<(usize, usize)>,
+        shortcuts: [Option<(u32, u32)>; HOTKEY_DESKTOP],
         fixed: Vec<FixedWindow>,
         fixed_timer: usize,
         portal_id: u64,
@@ -689,7 +1284,7 @@ mod win {
     }
 
     #[repr(C)]
-    #[derive(Default)]
+    #[derive(Default, Clone, Copy)]
     struct Placement {
         length: u32,
         flags: u32,
@@ -1057,17 +1652,24 @@ mod win {
     }
 
     pub(super) fn run() -> i32 {
-        let config = match Config::parse(
-            std::env::args_os()
-                .skip(1)
-                .map(|arg| arg.to_string_lossy().into_owned()),
-        ) {
-            Ok(config) => config,
-            Err(message) => {
-                fail(&message);
+        let watcher =
+            std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--watch-storage"));
+        if watcher {
+            // 等待主进程退出后再竞争单实例锁。主进程已退出时直接尝试恢复。
+            let Some(pid) = std::env::args_os()
+                .nth(2)
+                .and_then(|s| s.to_str()?.parse::<u32>().ok())
+            else {
                 return 1;
+            };
+            let handle = unsafe { OpenProcess(0x0010_0000, 0, pid) };
+            if handle != 0 {
+                let parent = Instance(handle);
+                unsafe {
+                    WaitForSingleObject(parent.0, u32::MAX);
+                }
             }
-        };
+        }
         let name = wide("Local\\WinHole.SingleInstance");
         let instance = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
         let error = unsafe { GetLastError() };
@@ -1086,8 +1688,26 @@ mod win {
                 SetThreadDpiAwarenessContext(-3);
             }
         }
+        live::recover_storage();
+        if watcher {
+            return 0;
+        }
+        // 先恢复窗口，配置错误不能阻断守护进程。
+        let config = match Config::load(
+            std::env::args_os()
+                .skip(1)
+                .map(|s| s.to_string_lossy().into_owned()),
+        ) {
+            Ok(c) => c,
+            Err(message) => {
+                fail(&message);
+                return 1;
+            }
+        };
         let keys = config.keys;
         *state() = Some(State {
+            pending_action: None,
+            shortcuts: [None; HOTKEY_DESKTOP],
             fixed: Vec::new(),
             fixed_timer: 0,
             portal_id: 0,
@@ -1107,38 +1727,26 @@ mod win {
             fail("无法创建 WinHole 托盘窗口。");
             return 1;
         };
-        for (i, vk) in keys[..3].iter().enumerate() {
-            if unsafe { RegisterHotKey(0, i as i32 + 1, MOD_NOREPEAT, *vk) } == 0 {
-                unregister_keys(i);
-                fail("无法注册快捷键，请检查是否被其他程序占用。F12 由 Windows 保留。");
-                return 1;
+        let defaults = Config::default();
+        for (index, &(mods, key)) in keys.iter().enumerate() {
+            let id = index + 1;
+            if id == HOTKEY_EXIT {
+                continue;
             }
-        }
-        let portal_modifier = if keys.contains(&VK_F4) || !register(HOTKEY_PORTAL, 0, VK_F4) {
-            if register(HOTKEY_PORTAL, MOD_CONTROL, VK_F4) {
-                Some(MOD_CONTROL)
+            let fallback = (mods | MOD_CONTROL, key);
+            let actual = if register(id, mods, key) {
+                Some((mods, key))
+            } else if id > HOTKEY_EXIT
+                && keys[index] == defaults.keys[index]
+                && !keys.contains(&fallback)
+                && register(id, fallback.0, key)
+            {
+                Some(fallback)
             } else {
                 None
-            }
-        } else {
-            Some(0)
-        };
-        if let Some(modifier) = portal_modifier {
-            if !register(HOTKEY_UNDO, modifier | MOD_SHIFT, VK_F4) {
-                fail("撤销快捷键不可用，请从托盘清除固定孔。");
-            }
-        } else {
-            fail("F4 和 Ctrl+F4 均不可用，无法使用固定穿透。");
-        }
-        for (id, key, name) in [
-            (HOTKEY_LIVE, 0x74, "活体截图"),
-            (HOTKEY_BAG, 0x75, "窗口背包"),
-            (HOTKEY_GAME, 0x76, "游戏小窗"),
-            (HOTKEY_POCKET, 0x77, "口袋窗口"),
-        ] {
-            if (keys.contains(&key) || !register(id, 0, key)) && !register(id, MOD_CONTROL, key) {
-                let n = key - 0x6f;
-                fail(&format!("F{n} 和 Ctrl+F{n} 均不可用，无法启动{name}。"));
+            };
+            if let Some(s) = state().as_mut() {
+                s.shortcuts[index] = actual;
             }
         }
         let mut msg = Msg::default();
@@ -1148,9 +1756,20 @@ mod win {
                 break result;
             }
             match msg.message {
-                WM_HOTKEY if msg.hwnd == 0 => handle_hotkey(msg.wparam),
+                WM_HOTKEY if msg.hwnd == 0 => {
+                    cancel_pending();
+                    handle_hotkey(msg.wparam)
+                }
                 WM_FOLLOW if msg.hwnd == 0 => update_overlay(Some((msg.wparam, msg.lparam))),
+                WM_TIMER if msg.hwnd == 0 && live::refresh(msg.wparam) => {}
                 WM_TIMER if msg.hwnd == 0 => {
+                    let pending = state().as_ref().and_then(|s| s.pending_action);
+                    if let Some((timer, id)) = pending
+                        && timer == msg.wparam
+                    {
+                        cancel_pending();
+                        handle_hotkey(id);
+                    }
                     let overlay_timer = state()
                         .as_ref()
                         .and_then(|s| s.overlay.as_ref())
@@ -1203,7 +1822,8 @@ mod win {
         disable();
         clear_fixed();
         live::cleanup();
-        unregister_keys(HOTKEY_POCKET);
+        cancel_pending();
+        unregister_keys(HOTKEY_DESKTOP);
         i32::from(result < 0)
     }
 
@@ -1248,16 +1868,85 @@ mod win {
             }
             HOTKEY_PORTAL => add_portal(),
             HOTKEY_UNDO => undo_portal(),
-            HOTKEY_LIVE => live::select(),
+            HOTKEY_LIVE => live::select(false),
+            HOTKEY_DESKTOP => live::select(true),
             HOTKEY_BAG => live::backpack(),
             HOTKEY_GAME => live::floating(false),
             HOTKEY_POCKET => live::floating(true),
+            HOTKEY_GATE => live::gate(false),
+            HOTKEY_COPY_GATE => live::gate(true),
             _ => {}
         }
     }
 
+    pub(super) fn shortcut_labels() -> Vec<(usize, String)> {
+        let guard = state();
+        let Some(s) = guard.as_ref() else {
+            return Vec::new();
+        };
+        crate::config::LABELS
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let binding = if i + 1 == HOTKEY_EXIT {
+                    crate::config::key_name(s.config.keys[i])
+                } else {
+                    s.shortcuts[i]
+                        .map(crate::config::key_name)
+                        .unwrap_or_else(|| "未注册".into())
+                };
+                (i + 1, format!("{name}\t{binding}"))
+            })
+            .collect()
+    }
+
+    fn cancel_pending() {
+        if let Some((timer, _)) = state().as_mut().and_then(|s| s.pending_action.take()) {
+            unsafe {
+                KillTimer(0, timer);
+            }
+        }
+    }
+
     pub(super) fn tray_action(action: Action) {
+        cancel_pending();
         match action {
+            Action::Stats => unsafe {
+                MessageBoxW(
+                    0,
+                    wide(&live::stats()).as_ptr(),
+                    wide("WinHole · 性能统计").as_ptr(),
+                    0x40,
+                );
+            },
+            Action::Layout(save) => match live::layout(save) {
+                Ok(text) => unsafe {
+                    MessageBoxW(
+                        0,
+                        wide(&text).as_ptr(),
+                        wide("WinHole · 布局").as_ptr(),
+                        0x40,
+                    );
+                },
+                Err(error) => fail(&error),
+            },
+            Action::EditConfig => {
+                if let Err(error) = crate::config::edit() {
+                    fail(&error);
+                }
+            }
+            Action::Hotkey(
+                id @ (1 | HOTKEY_PORTAL | HOTKEY_BAG | HOTKEY_GAME | HOTKEY_POCKET | HOTKEY_GATE
+                | HOTKEY_COPY_GATE),
+            ) => {
+                let timer = unsafe { SetTimer(0, 0, 2000, 0) };
+                if timer == 0 {
+                    fail("无法启动托盘操作计时器。");
+                } else if let Some(s) = state().as_mut() {
+                    s.pending_action = Some((timer, id));
+                }
+            }
+            Action::Hotkey(id) => handle_hotkey(id),
             Action::ToggleShape => {
                 if let Some(s) = state().as_mut() {
                     s.rectangular = !s.rectangular;
@@ -1441,7 +2130,7 @@ mod win {
             return;
         }
         let registered = if active {
-            register(HOTKEY_EXIT, 0, key)
+            register(HOTKEY_EXIT, key.0, key.1)
         } else {
             unsafe { UnregisterHotKey(0, HOTKEY_EXIT as i32) };
             false
@@ -1893,7 +2582,11 @@ mod win {
 
     unsafe extern "system" fn mouse_proc(code: i32, wparam: usize, lparam: isize) -> isize {
         if code == 0 && wparam == WM_MOUSEWHEEL {
-            let delta = unsafe { (*(lparam as *const MouseHook)).mouse_data >> 16 } as i16;
+            let event = unsafe { &*(lparam as *const MouseHook) };
+            if live::over_preview(event.point) {
+                return unsafe { CallNextHookEx(0, code, wparam, lparam) };
+            }
+            let delta = (event.mouse_data >> 16) as i16;
             if let Some(s) = state().as_mut().filter(|s| s.target.is_some() && !s.paused) {
                 s.radius = resize(s.radius, s.config.step, &mut s.wheel_remainder, delta);
             }
