@@ -1,0 +1,327 @@
+//! 隐藏的顶层窗口接收托盘回调、Explorer 重启广播和外部 WM_CLOSE。
+
+use std::marker::PhantomData;
+use std::ptr::null;
+
+pub enum Action {
+    ToggleShape,
+    ToggleLock,
+    ToggleEraser,
+    ClearPortals,
+    Exit,
+}
+
+const WM_CLOSE: u32 = 0x0010;
+const WM_RBUTTONUP: isize = 0x0205;
+const WM_TRAY: u32 = 0x8001;
+const ICON_ID: u32 = 1;
+const NIM_ADD: u32 = 0;
+const NIM_DELETE: u32 = 2;
+const NIF_MESSAGE: u32 = 1;
+const NIF_ICON: u32 = 2;
+const NIF_TIP: u32 = 4;
+const IDI_APPLICATION: usize = 32512;
+
+// 窗口额外空间中的两个 LONG，不保存指向 Rust 对象的指针。
+const STATUS: i32 = 0;
+const TASKBAR_CREATED: i32 = 4;
+const RECTANGULAR: i32 = 1;
+const LOCKED: i32 = 2;
+const ACTIVE: i32 = 4;
+const FIXED: i32 = 8;
+const ERASER: i32 = 16;
+
+#[repr(C)]
+struct WndClassW {
+    style: u32,
+    procedure: unsafe extern "system" fn(isize, u32, usize, isize) -> isize,
+    class_extra: i32,
+    window_extra: i32,
+    instance: isize,
+    icon: isize,
+    cursor: isize,
+    background: isize,
+    menu_name: *const u16,
+    class_name: *const u16,
+}
+
+#[repr(C)]
+struct NotifyIconDataW {
+    size: u32,
+    hwnd: isize,
+    id: u32,
+    flags: u32,
+    callback_message: u32,
+    icon: isize,
+    tip: [u16; 128],
+    state: u32,
+    state_mask: u32,
+    info: [u16; 256],
+    timeout_or_version: u32,
+    info_title: [u16; 64],
+    info_flags: u32,
+    guid: [u32; 4],
+    balloon_icon: isize,
+}
+
+const _: () = {
+    let win64 = size_of::<isize>() == 8;
+    assert!(size_of::<WndClassW>() == if win64 { 72 } else { 40 });
+    assert!(size_of::<NotifyIconDataW>() == if win64 { 976 } else { 956 });
+};
+
+#[repr(C)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(name: *const u16) -> isize;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn Shell_NotifyIconW(operation: u32, data: *mut NotifyIconDataW) -> i32;
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn RegisterClassW(class: *const WndClassW) -> u16;
+    fn UnregisterClassW(class: *const u16, instance: isize) -> i32;
+    fn RegisterWindowMessageW(name: *const u16) -> u32;
+    fn CreateWindowExW(
+        ex_style: u32,
+        class: *const u16,
+        title: *const u16,
+        style: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: isize,
+        menu: isize,
+        instance: isize,
+        param: *mut std::ffi::c_void,
+    ) -> isize;
+    fn DestroyWindow(hwnd: isize) -> i32;
+    fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+    fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+    fn SetWindowLongW(hwnd: isize, index: i32, value: i32) -> i32;
+    fn LoadIconW(instance: isize, name: *const u16) -> isize;
+    fn CreatePopupMenu() -> isize;
+    fn AppendMenuW(menu: isize, flags: u32, id: usize, text: *const u16) -> i32;
+    fn DestroyMenu(menu: isize) -> i32;
+    fn GetCursorPos(point: *mut Point) -> i32;
+    fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn TrackPopupMenu(
+        menu: isize,
+        flags: u32,
+        x: i32,
+        y: i32,
+        reserved: i32,
+        hwnd: isize,
+        rect: *const std::ffi::c_void,
+    ) -> i32;
+    fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+pub struct Tray {
+    hwnd: isize,
+    instance: isize,
+    class: Vec<u16>,
+    // DestroyWindow 必须在创建窗口的线程调用。
+    _thread_bound: PhantomData<*mut ()>,
+}
+
+impl Tray {
+    pub fn new() -> Option<Self> {
+        let class = wide("WinHole.Tray");
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let wc = WndClassW {
+                style: 0,
+                procedure: wndproc,
+                class_extra: 0,
+                window_extra: 8,
+                instance,
+                icon: 0,
+                cursor: 0,
+                background: 0,
+                menu_name: null(),
+                class_name: class.as_ptr(),
+            };
+            if instance == 0 || RegisterClassW(&wc) == 0 {
+                return None;
+            }
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                instance,
+                std::ptr::null_mut(),
+            );
+            if hwnd == 0 {
+                UnregisterClassW(class.as_ptr(), instance);
+                return None;
+            }
+            let tray = Self {
+                hwnd,
+                instance,
+                class,
+                _thread_bound: PhantomData,
+            };
+            let message = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+            SetWindowLongW(hwnd, TASKBAR_CREATED, message as i32);
+            notify(hwnd, NIM_ADD).then_some(tray)
+        }
+    }
+
+    pub fn set_status(
+        &self,
+        rectangular: bool,
+        locked: bool,
+        active: bool,
+        fixed: bool,
+        eraser: bool,
+    ) {
+        let status = (rectangular as i32 * RECTANGULAR)
+            | (locked as i32 * LOCKED)
+            | (active as i32 * ACTIVE)
+            | (fixed as i32 * FIXED)
+            | (eraser as i32 * ERASER);
+        unsafe {
+            if GetWindowLongW(self.hwnd, STATUS) != status {
+                SetWindowLongW(self.hwnd, STATUS, status);
+            }
+        }
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        unsafe {
+            SetWindowLongW(self.hwnd, TASKBAR_CREATED, 0);
+            notify(self.hwnd, NIM_DELETE);
+            DestroyWindow(self.hwnd);
+            UnregisterClassW(self.class.as_ptr(), self.instance);
+        }
+    }
+}
+
+fn notify(hwnd: isize, operation: u32) -> bool {
+    unsafe {
+        let mut data: NotifyIconDataW = std::mem::zeroed();
+        data.size = size_of::<NotifyIconDataW>() as u32;
+        data.hwnd = hwnd;
+        data.id = ICON_ID;
+        if operation == NIM_ADD {
+            data.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+            data.callback_message = WM_TRAY;
+            // 系统共享图标，无需 DestroyIcon。
+            data.icon = LoadIconW(0, IDI_APPLICATION as *const u16);
+            if data.icon == 0 {
+                return false;
+            }
+            for (unit, ch) in data.tip.iter_mut().zip("WinHole".encode_utf16()) {
+                *unit = ch;
+            }
+        }
+        Shell_NotifyIconW(operation, &mut data) != 0
+    }
+}
+
+fn popup(hwnd: isize) -> Option<Action> {
+    const MF_CHECKED: u32 = 0x08;
+    const MF_GRAYED: u32 = 0x01;
+    const MF_SEPARATOR: u32 = 0x0800;
+    const TPM_RIGHTBUTTON: u32 = 0x02;
+    const TPM_NONOTIFY: u32 = 0x80;
+    const TPM_RETURNCMD: u32 = 0x0100;
+
+    unsafe {
+        let mut point = Point { x: 0, y: 0 };
+        if GetCursorPos(&mut point) == 0 {
+            return None;
+        }
+        let status = GetWindowLongW(hwnd, STATUS);
+        let checked = |bit| if status & bit != 0 { MF_CHECKED } else { 0 };
+        let eraser = status & ERASER != 0;
+        let lock = checked(LOCKED)
+            | if status & ACTIVE == 0 || eraser {
+                MF_GRAYED
+            } else {
+                0
+            };
+        let menu = CreatePopupMenu();
+        if menu == 0 {
+            return None;
+        }
+        AppendMenuW(menu, checked(RECTANGULAR), 1, wide("矩形孔").as_ptr());
+        AppendMenuW(menu, lock, 2, wide("锁定跟随孔").as_ptr());
+        AppendMenuW(
+            menu,
+            checked(ERASER),
+            5,
+            wide("橡皮擦模式（按住左 Shift 涂抹）").as_ptr(),
+        );
+        let clear = if status & FIXED == 0 { MF_GRAYED } else { 0 };
+        AppendMenuW(menu, clear, 4, wide("清除所有固定孔").as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, 0, 3, wide("退出").as_ptr());
+        SetForegroundWindow(hwnd);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_RETURNCMD,
+            point.x,
+            point.y,
+            0,
+            hwnd,
+            null(),
+        );
+        // 按 Win32 托盘菜单约定投递 WM_NULL，确保下次菜单能正常关闭。
+        PostMessageW(hwnd, 0, 0, 0);
+        DestroyMenu(menu);
+        match command {
+            1 => Some(Action::ToggleShape),
+            2 => Some(Action::ToggleLock),
+            3 => Some(Action::Exit),
+            4 => Some(Action::ClearPortals),
+            5 => Some(Action::ToggleEraser),
+            _ => None,
+        }
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
+    let result = std::panic::catch_unwind(|| {
+        match msg {
+            WM_CLOSE => super::win::tray_action(Action::Exit),
+            WM_TRAY if wparam == ICON_ID as usize && lparam == WM_RBUTTONUP => {
+                if let Some(action) = popup(hwnd) {
+                    super::win::tray_action(action);
+                }
+            }
+            _ if msg >= 0xc000
+                && msg == unsafe { GetWindowLongW(hwnd, TASKBAR_CREATED) as u32 } =>
+            {
+                notify(hwnd, NIM_ADD);
+            }
+            _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+        0
+    });
+    result.unwrap_or(0)
+}
