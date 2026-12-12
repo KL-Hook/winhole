@@ -95,6 +95,125 @@ mod config {
         }
     }
 
+    pub fn preview_fit(w: i32, h: i32, width: i32, height: i32) -> Option<[i32; 4]> {
+        if w.min(h).min(width).min(height) <= 0 {
+            return None;
+        }
+        let scale = (width as f64 / w as f64).min(height as f64 / h as f64);
+        let dx = ((w as f64 * scale).round() as i32).max(1);
+        let dy = ((h as f64 * scale).round() as i32).max(1);
+        let x = (width - dx) / 2;
+        let y = (height - dy) / 2;
+        Some([x, y, x + dx, y + dy])
+    }
+
+    // 使用半开矩形；右、下边界向上取整，避免缩放后漏掉边缘像素。
+    pub fn map_region(
+        source: [i32; 4],
+        display: [i32; 4],
+        selection: [i32; 4],
+    ) -> Option<[i32; 4]> {
+        let mut result = [0; 4];
+        for i in 0..2 {
+            let j = i + 2;
+            let lo = selection[i].min(selection[j]).max(display[i]);
+            let hi = selection[i].max(selection[j]).min(display[j]);
+            if lo >= hi || source[i] >= source[j] {
+                return None;
+            }
+            let span = i64::from(display[j] - display[i]);
+            let scale = i64::from(source[j] - source[i]);
+            let offset = |v: i32| i64::from(v - display[i]) * scale;
+            result[i] = source[i] + (offset(lo) / span) as i32;
+            result[j] = source[i] + ((offset(hi) + span - 1) / span) as i32;
+        }
+        Some(result)
+    }
+
+    #[test]
+    fn nested_crop_clips_and_reverses() {
+        let src = [100, 200, 900, 600];
+        let view = [0, 50, 400, 250];
+        let crop = map_region(src, view, [300, 150, 100, -20]).unwrap();
+        assert_eq!(crop, [300, 200, 700, 400]);
+        assert_eq!(
+            map_region(crop, view, [0, 50, 200, 150]),
+            Some([300, 200, 500, 300])
+        );
+        assert_eq!(map_region(src, view, [0, 0, 400, 50]), None);
+        assert_eq!(map_region(src, view, [1, 60, 1, 80]), None);
+    }
+
+    #[test]
+    fn scaled_pixel_bounds() {
+        let src = [10, 20, 13, 23];
+        let view = [-5, 0, 0, 5];
+        assert_eq!(map_region(src, view, [-1, 4, 0, 5]), Some([12, 22, 13, 23]));
+        assert_eq!(map_region(src, view, [0, 4, 1, 5]), None);
+        assert_eq!(
+            map_region(src, view, [-4, 1, -3, 2]),
+            Some([10, 20, 12, 22])
+        );
+    }
+
+    pub fn pocket_bounds(screen: [i32; 4], window: [i32; 4], expanded: bool) -> [i32; 4] {
+        let [left, top, right, bottom] = screen;
+        let [x, y, r, b] = window;
+        let (w, h) = if expanded { (560, 346) } else { (192, 139) };
+        let w = w.min(right - left);
+        let h = h.min(bottom - top);
+        // 靠近屏幕哪侧就固定哪侧，展开后光标仍在窗口内。
+        let x = if x - left < right - r { x } else { r - w };
+        let y = if y - top < bottom - b { y } else { b - h };
+        [x.clamp(left, right - w), y.clamp(top, bottom - h), w, h]
+    }
+
+    #[test]
+    fn pocket_preserves_nearest_corner() {
+        let screen = [-1920, 0, 0, 1080];
+        assert_eq!(
+            pocket_bounds(screen, [-202, 931, -10, 1070], true),
+            [-570, 724, 560, 346]
+        );
+        assert_eq!(
+            pocket_bounds(screen, [-570, 724, -10, 1070], false),
+            [-202, 931, 192, 139]
+        );
+        assert_eq!(
+            pocket_bounds(screen, [-1930, -5, -1738, 134], true),
+            [-1920, 0, 560, 346]
+        );
+    }
+
+    #[test]
+    fn fits_live_preview() {
+        assert_eq!(preview_fit(1600, 900, 800, 600), Some([0, 75, 800, 525]));
+        assert_eq!(preview_fit(50, 100, 400, 400), Some([100, 0, 300, 400]));
+        assert_eq!(preview_fit(-10, 100, 400, 400), None);
+    }
+
+    pub fn overlay_opening(screen: [i32; 4], window: [i32; 4]) -> Option<[i32; 4]> {
+        let [left, top, right, bottom] = screen;
+        let [x, y, end_x, end_y] = window;
+        // 全屏时也保留三像素边缘。
+        let x = x.max(left + 3);
+        let y = y.max(top + 3);
+        let end_x = end_x.min(right - 3);
+        let end_y = end_y.min(bottom - 3);
+        (x < end_x && y < end_y).then_some([x - left, y - top, end_x - left, end_y - top])
+    }
+
+    #[test]
+    fn overlay_clips_to_monitor_and_preserves_fullscreen_border() {
+        let screen = [-1920, 0, 0, 1080];
+        assert_eq!(overlay_opening(screen, screen), Some([3, 3, 1917, 1077]));
+        assert_eq!(
+            overlay_opening(screen, [-500, 10, 200, 400]),
+            Some([1420, 10, 1917, 400])
+        );
+        assert_eq!(overlay_opening(screen, [10, 10, 100, 100]), None);
+    }
+
     pub fn screen_to_region(x: i32, y: i32, origin_x: i32, top: i32, rtl: bool) -> (i32, i32) {
         (if rtl { origin_x - 1 - x } else { x - origin_x }, y - top)
     }
@@ -306,6 +425,7 @@ mod eraser {
 
 #[cfg(windows)]
 mod win {
+    pub(crate) mod live;
     use super::{
         config::{Config, resize, screen_to_region},
         eraser::{Mark, Stroke},
@@ -327,6 +447,20 @@ mod win {
     const RGN_DIFF: i32 = 4;
     const RGN_COPY: i32 = 5;
     const VK_LSHIFT: i32 = 0xA0;
+    const GA_ROOT: u32 = 2;
+    const WM_FOLLOW: u32 = 0x8002;
+    const EVENT_FOREGROUND: u32 = 3;
+    const EVENT_CREATE: u32 = 0x8000;
+    const EVENT_SHOW: u32 = 0x8002;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct MonitorInfo {
+        size: u32,
+        bounds: Rect,
+        work: Rect,
+        flags: u32,
+    }
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_TOPMOST: i32 = 0x0000_0008;
     const WS_EX_LAYOUTRTL: i32 = 0x0040_0000;
@@ -338,6 +472,10 @@ mod win {
     const HOTKEY_EXIT: usize = 4;
     const HOTKEY_PORTAL: usize = 5;
     const HOTKEY_UNDO: usize = 6;
+    const HOTKEY_LIVE: usize = 7;
+    const HOTKEY_BAG: usize = 8;
+    const HOTKEY_GAME: usize = 9;
+    const HOTKEY_POCKET: usize = 10;
     const VK_F4: u32 = 0x73;
     // F4 优先作为穿透键；若用户已把 F4 分配给原有动作，则改用 Ctrl+F4。
     const MOD_CONTROL: u32 = 2;
@@ -402,6 +540,24 @@ mod win {
         fn GetDesktopWindow() -> isize;
         fn GetShellWindow() -> isize;
         fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
+        fn GetForegroundWindow() -> isize;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsIconic(hwnd: isize) -> i32;
+        fn ShowWindow(hwnd: isize, command: i32) -> i32;
+        fn SetLayeredWindowAttributes(hwnd: isize, key: u32, alpha: u8, flags: u32) -> i32;
+        fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+        fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+        fn SetWinEventHook(
+            min: u32,
+            max: u32,
+            module: isize,
+            callback: unsafe extern "system" fn(isize, u32, isize, i32, i32, u32, u32),
+            pid: u32,
+            tid: u32,
+            flags: u32,
+        ) -> isize;
+        fn UnhookWinEvent(hook: isize) -> i32;
+        fn PostMessageW(hwnd: isize, msg: u32, wp: usize, lp: isize) -> i32;
         fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
         fn GetWindowRgn(hwnd: isize, region: isize) -> i32;
         fn SetWindowRgn(hwnd: isize, region: isize, redraw: i32) -> i32;
@@ -528,6 +684,370 @@ mod win {
         paused: bool,
         rectangular: bool,
         eraser: bool,
+        overlay: Option<Overlay>,
+        virtual_window: Option<VirtualWindow>,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Placement {
+        length: u32,
+        flags: u32,
+        show: u32,
+        min: Point,
+        max: Point,
+        normal: Rect,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowPlacement(hwnd: isize, placement: *mut Placement) -> i32;
+        fn SetWindowPlacement(hwnd: isize, placement: *const Placement) -> i32;
+        fn GetClientRect(hwnd: isize, rect: *mut Rect) -> i32;
+        fn ClientToScreen(hwnd: isize, point: *mut Point) -> i32;
+        fn GetWindow(hwnd: isize, cmd: u32) -> isize;
+        fn IsZoomed(hwnd: isize) -> i32;
+    }
+
+    struct VirtualWindow {
+        frame: isize,
+        target: isize,
+        placement: Placement,
+        last: Option<Rect>,
+    }
+
+    impl Drop for VirtualWindow {
+        fn drop(&mut self) {
+            unsafe {
+                KillTimer(self.frame, 1);
+                if GetPropW(self.target, virtual_property().as_ptr()) == self.frame {
+                    RemovePropW(self.target, virtual_property().as_ptr());
+                    if SetWindowPlacement(self.target, &self.placement) == 0 {
+                        fail("无法恢复目标窗口，请手动调整窗口大小。");
+                    }
+                }
+                super::tray::DestroyWindow(self.frame);
+            }
+        }
+    }
+
+    fn virtual_property() -> Vec<u16> {
+        wide("WinHole.VirtualFrame")
+    }
+
+    fn start_virtual() -> Option<VirtualWindow> {
+        unsafe {
+            let frame = super::tray::create_frame();
+            if frame == 0 {
+                return None;
+            }
+            let session = VirtualWindow {
+                frame,
+                target: 0,
+                placement: Placement::default(),
+                last: None,
+            };
+            if SetTimer(frame, 1, 40, 0) == 0 {
+                return None;
+            }
+            ShowWindow(frame, 5);
+            Some(session)
+        }
+    }
+
+    impl VirtualWindow {
+        fn sync(&mut self) -> Result<(), &'static str> {
+            unsafe {
+                let fg = GetForegroundWindow();
+                if self.target == 0 {
+                    if foreground_bounds(fg).is_none() || GetWindow(fg, 4) != 0 || alive(fg) {
+                        return Ok(());
+                    }
+                    self.placement.length = size_of::<Placement>() as u32;
+                    if GetWindowPlacement(fg, &mut self.placement) == 0
+                        || SetPropW(fg, virtual_property().as_ptr(), self.frame) == 0
+                    {
+                        return Err("无法绑定窗口，请选择同权限的普通应用。");
+                    }
+                    self.target = fg;
+                    if IsZoomed(fg) != 0 {
+                        ShowWindow(fg, 9);
+                    }
+                }
+                if GetPropW(self.target, virtual_property().as_ptr()) != self.frame {
+                    return Err("");
+                }
+                if IsIconic(self.frame) != 0 || IsIconic(self.target) != 0 {
+                    return Ok(());
+                }
+                let mut client = Rect::default();
+                let mut origin = Point::default();
+                if GetClientRect(self.frame, &mut client) == 0
+                    || ClientToScreen(self.frame, &mut origin) == 0
+                    || client.right <= 12
+                    || client.bottom <= 12
+                {
+                    return Ok(());
+                }
+                let area = Rect {
+                    left: origin.x + 5,
+                    top: origin.y + 5,
+                    right: origin.x + client.right - 5,
+                    bottom: origin.y + client.bottom - 5,
+                };
+                let error = "无法同步虚拟窗口，已停止该模式。";
+                if fg == self.target
+                    && GetWindow(self.target, 2) != self.frame
+                    && GetWindowLongW(self.target, GWL_EXSTYLE) & WS_EX_TOPMOST == 0
+                {
+                    SetWindowPos(self.frame, self.target, 0, 0, 0, 0, TOP_FLAGS);
+                }
+                let changed = self.last != Some(area);
+                if changed {
+                    let outer = window_rect(self.frame).ok_or(error)?;
+                    let border = Region::new(CreateRectRgn(
+                        0,
+                        0,
+                        outer.right - outer.left,
+                        outer.bottom - outer.top,
+                    ))
+                    .ok_or(error)?;
+                    let inside = Region::new(CreateRectRgn(
+                        area.left - outer.left,
+                        area.top - outer.top,
+                        area.right - outer.left,
+                        area.bottom - outer.top,
+                    ))
+                    .ok_or(error)?;
+                    if CombineRgn(border.0, border.0, inside.0, RGN_DIFF) == 0
+                        || !border.apply(self.frame)
+                    {
+                        return Err(error);
+                    }
+                }
+                // 外框获得焦点时把目标放到其后，避免其他应用夹在中间。
+                let raise = fg == self.frame
+                    && GetWindow(self.frame, 2) != self.target
+                    && GetWindowLongW(self.target, GWL_EXSTYLE) & WS_EX_TOPMOST == 0;
+                if changed || raise || window_rect(self.target) != Some(area) {
+                    if IsZoomed(self.target) != 0 {
+                        ShowWindow(self.target, 9);
+                    }
+                    let flags = 0x0010 | 0x0200 | if raise { 0 } else { 4 };
+                    if SetWindowPos(
+                        self.target,
+                        self.frame,
+                        area.left,
+                        area.top,
+                        area.right - area.left,
+                        area.bottom - area.top,
+                        flags,
+                    ) == 0
+                    {
+                        return Err(error);
+                    }
+                    self.last = Some(area);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(super) fn frame_tick(frame: isize) {
+        let session = state().as_mut().and_then(|s| s.virtual_window.take());
+        let Some(mut session) = session else {
+            return;
+        };
+        if frame == session.frame
+            && let Err(error) = session.sync()
+        {
+            drop(session);
+            if !error.is_empty() {
+                fail(error);
+            }
+            return;
+        }
+        if let Some(s) = state().as_mut() {
+            s.virtual_window = Some(session);
+        }
+    }
+
+    pub(super) fn close_frame() {
+        let session = state().as_mut().and_then(|s| s.virtual_window.take());
+        drop(session);
+    }
+
+    struct Overlay {
+        hwnd: isize,
+        hooks: [isize; 2],
+        timer: usize,
+        last: Option<(isize, Rect, Rect)>,
+    }
+
+    impl Drop for Overlay {
+        fn drop(&mut self) {
+            unsafe {
+                for hook in self.hooks {
+                    if hook != 0 {
+                        UnhookWinEvent(hook);
+                    }
+                }
+                if self.timer != 0 {
+                    KillTimer(0, self.timer);
+                }
+                super::tray::DestroyWindow(self.hwnd);
+            }
+        }
+    }
+
+    unsafe extern "system" fn follow_event(
+        hook: isize,
+        event: u32,
+        hwnd: isize,
+        object: i32,
+        child: i32,
+        _: u32,
+        _: u32,
+    ) {
+        if hwnd != 0
+            && object == 0
+            && child == 0
+            && matches!(event, EVENT_FOREGROUND | EVENT_CREATE | EVENT_SHOW)
+        {
+            // 非进程内回调在注册线程执行，延后到主循环处理，避免重入。
+            unsafe { PostMessageW(0, WM_FOLLOW, hook as usize, hwnd) };
+        }
+    }
+
+    impl Overlay {
+        fn new() -> Option<Self> {
+            unsafe {
+                // 分层、鼠标穿透、工具窗口、不激活；STATIC 的黑色矩形作为遮罩。
+                let hwnd = super::tray::CreateWindowExW(
+                    0x0808_00a0,
+                    wide("STATIC").as_ptr(),
+                    null(),
+                    0x8000_0004,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    GetModuleHandleW(null()),
+                    std::ptr::null_mut(),
+                );
+                if hwnd == 0 {
+                    return None;
+                }
+                let mut overlay = Self {
+                    hwnd,
+                    hooks: [0; 2],
+                    timer: 0,
+                    last: None,
+                };
+                if SetLayeredWindowAttributes(hwnd, 0, 160, 2) == 0 {
+                    return None;
+                }
+                // WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
+                overlay.hooks = [
+                    SetWinEventHook(EVENT_FOREGROUND, EVENT_FOREGROUND, 0, follow_event, 0, 0, 2),
+                    SetWinEventHook(EVENT_CREATE, EVENT_SHOW, 0, follow_event, 0, 0, 2),
+                ];
+                overlay.timer = SetTimer(0, 0, 50, 0);
+                if overlay.timer == 0 || overlay.hooks.contains(&0) {
+                    return None;
+                }
+                Some(overlay)
+            }
+        }
+    }
+
+    fn foreground_bounds(hwnd: isize) -> Option<(Rect, Rect)> {
+        unsafe {
+            let mut pid = 0;
+            if hwnd == 0
+                || hwnd == GetDesktopWindow()
+                || hwnd == GetShellWindow()
+                || GetAncestor(hwnd, GA_ROOT) != hwnd
+                || IsWindowVisible(hwnd) == 0
+                || IsIconic(hwnd) != 0
+                || GetWindowThreadProcessId(hwnd, &mut pid) == 0
+                || pid == std::process::id()
+                || GetWindowLongW(hwnd, GWL_EXSTYLE) & 0x0800_0080 != 0
+            {
+                return None;
+            }
+            let rect = window_rect(hwnd)?;
+            let mut info = MonitorInfo {
+                size: size_of::<MonitorInfo>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(MonitorFromWindow(hwnd, 0), &mut info) == 0 {
+                return None;
+            }
+            let screen = info.bounds;
+            let [left, top, right, bottom] = super::config::overlay_opening(
+                [screen.left, screen.top, screen.right, screen.bottom],
+                [rect.left, rect.top, rect.right, rect.bottom],
+            )?;
+            Some((
+                screen,
+                Rect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                },
+            ))
+        }
+    }
+
+    fn update_overlay(event: Option<(usize, isize)>) {
+        let Some((overlay, hooks, last)) = state()
+            .as_ref()
+            .and_then(|s| s.overlay.as_ref())
+            .map(|o| (o.hwnd, o.hooks, o.last))
+        else {
+            return;
+        };
+        let hwnd = unsafe { GetForegroundWindow() };
+        if let Some((hook, candidate)) = event
+            && (!hooks.contains(&(hook as isize)) || candidate != hwnd)
+        {
+            return;
+        }
+        let bounds = foreground_bounds(hwnd);
+        let next = bounds.map(|(screen, rect)| (hwnd, screen, rect));
+        if next == last {
+            return;
+        }
+        unsafe {
+            if bounds.is_none() {
+                ShowWindow(overlay, 0);
+            }
+            if let Some((screen, rect)) = bounds {
+                let w = screen.right - screen.left;
+                let h = screen.bottom - screen.top;
+                let Some(mask) = Region::new(CreateRectRgn(0, 0, w, h)) else {
+                    return;
+                };
+                let Some(hole) =
+                    Region::new(CreateRectRgn(rect.left, rect.top, rect.right, rect.bottom))
+                else {
+                    return;
+                };
+                if CombineRgn(mask.0, mask.0, hole.0, RGN_DIFF) == 0
+                    || !mask.apply(overlay)
+                    || SetWindowPos(overlay, -1, screen.left, screen.top, w, h, 0x0050) == 0
+                {
+                    return;
+                }
+            }
+        }
+        if let Some(o) = state().as_mut().and_then(|s| s.overlay.as_mut()) {
+            o.last = next;
+        }
     }
 
     // 低级鼠标回调与窗口消息都在当前线程分发；不要跨 Win32 调用持锁。
@@ -580,6 +1100,8 @@ mod win {
             paused: false,
             rectangular: false,
             eraser: false,
+            overlay: None,
+            virtual_window: None,
         });
         let Some(tray) = Tray::new() else {
             fail("无法创建 WinHole 托盘窗口。");
@@ -608,6 +1130,17 @@ mod win {
         } else {
             fail("F4 和 Ctrl+F4 均不可用，无法使用固定穿透。");
         }
+        for (id, key, name) in [
+            (HOTKEY_LIVE, 0x74, "活体截图"),
+            (HOTKEY_BAG, 0x75, "窗口背包"),
+            (HOTKEY_GAME, 0x76, "游戏小窗"),
+            (HOTKEY_POCKET, 0x77, "口袋窗口"),
+        ] {
+            if (keys.contains(&key) || !register(id, 0, key)) && !register(id, MOD_CONTROL, key) {
+                let n = key - 0x6f;
+                fail(&format!("F{n} 和 Ctrl+F{n} 均不可用，无法启动{name}。"));
+            }
+        }
         let mut msg = Msg::default();
         let result = loop {
             let result = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
@@ -616,7 +1149,15 @@ mod win {
             }
             match msg.message {
                 WM_HOTKEY if msg.hwnd == 0 => handle_hotkey(msg.wparam),
+                WM_FOLLOW if msg.hwnd == 0 => update_overlay(Some((msg.wparam, msg.lparam))),
                 WM_TIMER if msg.hwnd == 0 => {
+                    let overlay_timer = state()
+                        .as_ref()
+                        .and_then(|s| s.overlay.as_ref())
+                        .map(|o| o.timer);
+                    if overlay_timer == Some(msg.wparam) {
+                        update_overlay(None);
+                    }
                     let timers = state()
                         .as_ref()
                         .map(|s| (s.target.as_ref().map(|t| t.timer), s.fixed_timer));
@@ -640,15 +1181,29 @@ mod win {
                     s.target.is_some(),
                     !s.fixed.is_empty(),
                     s.eraser,
+                    s.overlay.is_some(),
+                    s.virtual_window.is_some(),
                 )
             });
-            if let Some((rectangular, locked, active, fixed, eraser)) = status {
-                tray.set_status(rectangular, locked, active, fixed, eraser);
+            if let Some((rectangular, locked, active, fixed, eraser, auto, virtual_active)) = status
+            {
+                tray.set_status(
+                    rectangular,
+                    locked,
+                    active,
+                    fixed,
+                    eraser,
+                    (auto, virtual_active),
+                );
             }
         };
+        close_frame();
+        let overlay = state().as_mut().and_then(|s| s.overlay.take());
+        drop(overlay);
         disable();
         clear_fixed();
-        unregister_keys(HOTKEY_UNDO);
+        live::cleanup();
+        unregister_keys(HOTKEY_POCKET);
         i32::from(result < 0)
     }
 
@@ -685,6 +1240,7 @@ mod win {
                 }
                 tick();
             }
+            HOTKEY_EXIT if live::cancel() => {}
             HOTKEY_EXIT => {
                 if state().as_ref().is_some_and(|s| s.exit_registered) {
                     unsafe { PostQuitMessage(0) };
@@ -692,6 +1248,10 @@ mod win {
             }
             HOTKEY_PORTAL => add_portal(),
             HOTKEY_UNDO => undo_portal(),
+            HOTKEY_LIVE => live::select(),
+            HOTKEY_BAG => live::backpack(),
+            HOTKEY_GAME => live::floating(false),
+            HOTKEY_POCKET => live::floating(true),
             _ => {}
         }
     }
@@ -733,6 +1293,30 @@ mod win {
                     t.anchor = if anchor.is_some() { None } else { center };
                 }
                 refresh(true);
+            }
+            Action::ToggleVirtual => {
+                if state().as_ref().is_some_and(|s| s.virtual_window.is_some()) {
+                    close_frame();
+                } else if let Some(session) = start_virtual() {
+                    if let Some(s) = state().as_mut() {
+                        s.virtual_window = Some(session);
+                    }
+                } else {
+                    fail("无法创建虚拟窗口。");
+                }
+            }
+            Action::ToggleAutoFollow => {
+                let previous = state().as_mut().and_then(|s| s.overlay.take());
+                if previous.is_none() {
+                    let Some(overlay) = Overlay::new() else {
+                        fail("无法启动覆盖容器。");
+                        return;
+                    };
+                    if let Some(s) = state().as_mut() {
+                        s.overlay = Some(overlay);
+                    }
+                    update_overlay(None);
+                }
             }
             Action::ClearPortals => clear_fixed(),
             Action::Exit => unsafe { PostQuitMessage(0) },

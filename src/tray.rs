@@ -7,6 +7,8 @@ pub enum Action {
     ToggleShape,
     ToggleLock,
     ToggleEraser,
+    ToggleAutoFollow,
+    ToggleVirtual,
     ClearPortals,
     Exit,
 }
@@ -30,6 +32,8 @@ const LOCKED: i32 = 2;
 const ACTIVE: i32 = 4;
 const FIXED: i32 = 8;
 const ERASER: i32 = 16;
+const AUTO_FOLLOW: i32 = 32;
+const VIRTUAL: i32 = 64;
 
 #[repr(C)]
 struct WndClassW {
@@ -91,7 +95,7 @@ unsafe extern "system" {
     fn RegisterClassW(class: *const WndClassW) -> u16;
     fn UnregisterClassW(class: *const u16, instance: isize) -> i32;
     fn RegisterWindowMessageW(name: *const u16) -> u32;
-    fn CreateWindowExW(
+    pub(crate) fn CreateWindowExW(
         ex_style: u32,
         class: *const u16,
         title: *const u16,
@@ -105,11 +109,15 @@ unsafe extern "system" {
         instance: isize,
         param: *mut std::ffi::c_void,
     ) -> isize;
-    fn DestroyWindow(hwnd: isize) -> i32;
+    pub(crate) fn DestroyWindow(hwnd: isize) -> i32;
     fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
     fn SetWindowLongW(hwnd: isize, index: i32, value: i32) -> i32;
     fn LoadIconW(instance: isize, name: *const u16) -> isize;
+    fn CreateMenu() -> isize;
+    fn GetMenu(hwnd: isize) -> isize;
+    fn SetMenu(hwnd: isize, menu: isize) -> i32;
+    fn GetWindowTextW(hwnd: isize, text: *mut u16, count: i32) -> i32;
     fn CreatePopupMenu() -> isize;
     fn AppendMenuW(menu: isize, flags: u32, id: usize, text: *const u16) -> i32;
     fn DestroyMenu(menu: isize) -> i32;
@@ -152,7 +160,7 @@ impl Tray {
                 instance,
                 icon: 0,
                 cursor: 0,
-                background: 0,
+                background: 7, // COLOR_WINDOWFRAME + 1，为预览留白和框选遮罩提供底色。
                 menu_name: null(),
                 class_name: class.as_ptr(),
             };
@@ -196,12 +204,16 @@ impl Tray {
         active: bool,
         fixed: bool,
         eraser: bool,
+        containers: (bool, bool),
     ) {
+        let (auto_follow, virtual_active) = containers;
         let status = (rectangular as i32 * RECTANGULAR)
             | (locked as i32 * LOCKED)
             | (active as i32 * ACTIVE)
             | (fixed as i32 * FIXED)
-            | (eraser as i32 * ERASER);
+            | (eraser as i32 * ERASER)
+            | (auto_follow as i32 * AUTO_FOLLOW)
+            | (virtual_active as i32 * VIRTUAL);
         unsafe {
             if GetWindowLongW(self.hwnd, STATUS) != status {
                 SetWindowLongW(self.hwnd, STATUS, status);
@@ -277,6 +289,18 @@ fn popup(hwnd: isize) -> Option<Action> {
             5,
             wide("橡皮擦模式（按住左 Shift 涂抹）").as_ptr(),
         );
+        AppendMenuW(
+            menu,
+            checked(AUTO_FOLLOW),
+            6,
+            wide("覆盖容器（自动跟随新窗口）").as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            checked(VIRTUAL),
+            7,
+            wide("虚拟窗口（绑定下一个前台主窗口）").as_ptr(),
+        );
         let clear = if status & FIXED == 0 { MF_GRAYED } else { 0 };
         AppendMenuW(menu, clear, 4, wide("清除所有固定孔").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -300,13 +324,105 @@ fn popup(hwnd: isize) -> Option<Action> {
             3 => Some(Action::Exit),
             4 => Some(Action::ClearPortals),
             5 => Some(Action::ToggleEraser),
+            6 => Some(Action::ToggleAutoFollow),
+            7 => Some(Action::ToggleVirtual),
             _ => None,
         }
     }
 }
 
+pub(crate) fn set_tabs(hwnd: isize, sources: &[isize], active: isize) {
+    unsafe {
+        let menu = CreateMenu();
+        if menu == 0 {
+            return;
+        }
+        for (i, &source) in sources.iter().enumerate() {
+            let mut text = [0; 64];
+            let len = GetWindowTextW(source, text.as_mut_ptr(), text.len() as i32);
+            let title: String = String::from_utf16_lossy(&text[..len as usize])
+                .chars()
+                .take(12)
+                .collect();
+            let mark = if source == active { "▶ " } else { "" };
+            let label = format!("{mark}{} {}", i + 1, title.replace('&', "&&"));
+            AppendMenuW(menu, 0, i + 1, wide(&label).as_ptr());
+        }
+        AppendMenuW(menu, 0, 0xffff, wide("关闭当前页").as_ptr());
+        let old = GetMenu(hwnd);
+        if SetMenu(hwnd, menu) == 0 {
+            DestroyMenu(menu);
+        } else if old != 0 {
+            DestroyMenu(old);
+        }
+    }
+}
+
+pub(crate) fn create_live(selector: bool, [x, y, w, h]: [i32; 4]) -> isize {
+    unsafe {
+        let hwnd = CreateWindowExW(
+            if selector { 0x0008_0088 } else { 8 },
+            wide("WinHole.Tray").as_ptr(),
+            wide("WinHole · 活体截图").as_ptr(),
+            if selector { 0x8000_0000 } else { 0x00cf_0000 },
+            x,
+            y,
+            w,
+            h,
+            0,
+            0,
+            GetModuleHandleW(null()),
+            std::ptr::null_mut(),
+        );
+        if hwnd != 0 {
+            SetWindowLongW(hwnd, STATUS, if selector { -2 } else { -3 });
+        }
+        hwnd
+    }
+}
+
+pub(crate) fn create_frame() -> isize {
+    unsafe {
+        // 使用原生标题栏、缩放边框、最大化和关闭按钮，不提供独立最小化。
+        let frame = CreateWindowExW(
+            0,
+            wide("WinHole.Tray").as_ptr(),
+            wide("WinHole · 虚拟窗口").as_ptr(),
+            0x00cd_0000,
+            i32::MIN,
+            0,
+            960,
+            600,
+            0,
+            0,
+            GetModuleHandleW(null()),
+            std::ptr::null_mut(),
+        );
+        if frame != 0 {
+            SetWindowLongW(frame, STATUS, -1);
+        }
+        frame
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
     let result = std::panic::catch_unwind(|| {
+        let status = unsafe { GetWindowLongW(hwnd, STATUS) };
+        if matches!(status, -2 | -3) {
+            return super::win::live::message(hwnd, status == -2, msg, wparam, lparam)
+                .unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) });
+        }
+        if status == -1 {
+            match msg {
+                WM_CLOSE => super::win::close_frame(),
+                0x0113 if wparam == 1 => super::win::frame_tick(hwnd),
+                0x0003 | 0x0005 => {
+                    unsafe { PostMessageW(hwnd, 0x0113, 1, 0) };
+                }
+                _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            }
+            return 0;
+        }
         match msg {
             WM_CLOSE => super::win::tray_action(Action::Exit),
             WM_TRAY if wparam == ICON_ID as usize && lparam == WM_RBUTTONUP => {
