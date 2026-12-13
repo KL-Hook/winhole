@@ -4,18 +4,10 @@ use std::marker::PhantomData;
 use std::ptr::null;
 
 pub enum Action {
-    ToggleShape,
-    ToggleLock,
-    ToggleAutoFollow,
     ToggleVirtual,
     ClearPortals,
-    Hotkey(usize),
-    Stats,
-    Layout(bool),
-    EditConfig,
     Exit,
 }
-
 const WM_CLOSE: u32 = 0x0010;
 const WM_RBUTTONUP: isize = 0x0205;
 const WM_TRAY: u32 = 0x8001;
@@ -30,13 +22,8 @@ const IDI_APPLICATION: usize = 32512;
 // 窗口额外空间中的两个 LONG，不保存指向 Rust 对象的指针。
 const STATUS: i32 = 0;
 const TASKBAR_CREATED: i32 = 4;
-const RECTANGULAR: i32 = 1;
-const LOCKED: i32 = 2;
-const ACTIVE: i32 = 4;
-const FIXED: i32 = 8;
-const AUTO_FOLLOW: i32 = 32;
-const VIRTUAL: i32 = 64;
-
+const FIXED: i32 = 1;
+const VIRTUAL: i32 = 2;
 #[repr(C)]
 struct WndClassW {
     style: u32,
@@ -97,7 +84,7 @@ unsafe extern "system" {
     fn RegisterClassW(class: *const WndClassW) -> u16;
     fn UnregisterClassW(class: *const u16, instance: isize) -> i32;
     fn RegisterWindowMessageW(name: *const u16) -> u32;
-    pub(crate) fn CreateWindowExW(
+    fn CreateWindowExW(
         ex_style: u32,
         class: *const u16,
         title: *const u16,
@@ -116,10 +103,6 @@ unsafe extern "system" {
     fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
     fn SetWindowLongW(hwnd: isize, index: i32, value: i32) -> i32;
     fn LoadIconW(instance: isize, name: *const u16) -> isize;
-    fn CreateMenu() -> isize;
-    fn GetMenu(hwnd: isize) -> isize;
-    fn SetMenu(hwnd: isize, menu: isize) -> i32;
-    fn GetWindowTextW(hwnd: isize, text: *mut u16, count: i32) -> i32;
     fn CreatePopupMenu() -> isize;
     fn AppendMenuW(menu: isize, flags: u32, id: usize, text: *const u16) -> i32;
     fn DestroyMenu(menu: isize) -> i32;
@@ -150,19 +133,19 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub fn new(stress: bool) -> Option<Self> {
+    pub fn new() -> Option<Self> {
         let class = wide("WinHole.Tray");
         unsafe {
             let instance = GetModuleHandleW(null());
             let wc = WndClassW {
-                style: 8, // CS_DBLCLKS
+                style: 0,
                 procedure: wndproc,
                 class_extra: 0,
                 window_extra: 8,
                 instance,
                 icon: 0,
                 cursor: 0,
-                background: 7, // COLOR_WINDOWFRAME + 1，为预览留白和框选遮罩提供底色。
+                background: 7,
                 menu_name: null(),
                 class_name: class.as_ptr(),
             };
@@ -193,30 +176,14 @@ impl Tray {
                 class,
                 _thread_bound: PhantomData,
             };
-            if stress {
-                return Some(tray);
-            }
             let message = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
             SetWindowLongW(hwnd, TASKBAR_CREATED, message as i32);
             notify(hwnd, NIM_ADD).then_some(tray)
         }
     }
 
-    pub fn set_status(
-        &self,
-        rectangular: bool,
-        locked: bool,
-        active: bool,
-        fixed: bool,
-        containers: (bool, bool),
-    ) {
-        let (auto_follow, virtual_active) = containers;
-        let status = (rectangular as i32 * RECTANGULAR)
-            | (locked as i32 * LOCKED)
-            | (active as i32 * ACTIVE)
-            | (fixed as i32 * FIXED)
-            | (auto_follow as i32 * AUTO_FOLLOW)
-            | (virtual_active as i32 * VIRTUAL);
+    pub fn set_status(&self, fixed: bool, virtual_active: bool) {
+        let status = (fixed as i32 * FIXED) | (virtual_active as i32 * VIRTUAL);
         unsafe {
             if GetWindowLongW(self.hwnd, STATUS) != status {
                 SetWindowLongW(self.hwnd, STATUS, status);
@@ -245,10 +212,7 @@ fn notify(hwnd: isize, operation: u32) -> bool {
         if operation == NIM_ADD {
             data.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             data.callback_message = WM_TRAY;
-            data.icon = LoadIconW(GetModuleHandleW(null()), 101 as *const u16);
-            if data.icon == 0 {
-                data.icon = LoadIconW(0, IDI_APPLICATION as *const u16);
-            }
+            data.icon = LoadIconW(0, IDI_APPLICATION as *const u16);
             if data.icon == 0 {
                 return false;
             }
@@ -265,7 +229,6 @@ fn notify(hwnd: isize, operation: u32) -> bool {
 }
 
 fn popup(hwnd: isize) -> Option<Action> {
-    const HOTKEY_BASE: usize = 100;
     const MF_CHECKED: u32 = 0x08;
     const MF_GRAYED: u32 = 0x01;
     const MF_SEPARATOR: u32 = 0x0800;
@@ -280,19 +243,10 @@ fn popup(hwnd: isize) -> Option<Action> {
         }
         let status = GetWindowLongW(hwnd, STATUS);
         let checked = |bit| if status & bit != 0 { MF_CHECKED } else { 0 };
-        let lock = checked(LOCKED) | if status & ACTIVE == 0 { MF_GRAYED } else { 0 };
         let menu = CreatePopupMenu();
         if menu == 0 {
             return None;
         }
-        AppendMenuW(menu, checked(RECTANGULAR), 1, wide("矩形孔").as_ptr());
-        AppendMenuW(menu, lock, 2, wide("锁定跟随孔").as_ptr());
-        AppendMenuW(
-            menu,
-            checked(AUTO_FOLLOW),
-            6,
-            wide("覆盖容器（自动跟随新窗口）").as_ptr(),
-        );
         AppendMenuW(
             menu,
             checked(VIRTUAL),
@@ -301,27 +255,7 @@ fn popup(hwnd: isize) -> Option<Action> {
         );
         let clear = if status & FIXED == 0 { MF_GRAYED } else { 0 };
         AppendMenuW(menu, clear, 4, wide("清除所有固定孔").as_ptr());
-        let shortcuts = super::win::shortcut_labels();
-        // 开孔、截图、窗口管理、传送门；退出沿用原菜单项。
-        for group in [&[1, 2, 4, 5][..], &[6, 12], &[7, 8, 9], &[10, 11]] {
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            for &id in group {
-                let Some((_, title)) = shortcuts.iter().find(|(key, _)| *key == id) else {
-                    continue;
-                };
-                let mut label = title.clone();
-                if matches!(id, 1 | 4 | 7..=11) {
-                    let pos = label.find('\t').unwrap_or(label.len());
-                    label.insert_str(pos, "（2 秒后）");
-                }
-                AppendMenuW(menu, 0, HOTKEY_BASE + id, wide(&label).as_ptr());
-            }
-        }
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, 0, 9, wide("保存当前布局").as_ptr());
-        AppendMenuW(menu, 0, 10, wide("恢复已保存布局").as_ptr());
-        AppendMenuW(menu, 0, 11, wide("性能统计").as_ptr());
-        AppendMenuW(menu, 0, 8, wide("编辑配置").as_ptr());
         AppendMenuW(menu, 0, 3, wide("退出").as_ptr());
         SetForegroundWindow(hwnd);
         let command = TrackPopupMenu(
@@ -337,72 +271,11 @@ fn popup(hwnd: isize) -> Option<Action> {
         PostMessageW(hwnd, 0, 0, 0);
         DestroyMenu(menu);
         match command {
-            1 => Some(Action::ToggleShape),
-            2 => Some(Action::ToggleLock),
             3 => Some(Action::Exit),
             4 => Some(Action::ClearPortals),
-            6 => Some(Action::ToggleAutoFollow),
             7 => Some(Action::ToggleVirtual),
-            11 => Some(Action::Stats),
-            9 | 10 => Some(Action::Layout(command == 9)),
-            8 => Some(Action::EditConfig),
-            cmd if cmd > HOTKEY_BASE as i32 => Some(Action::Hotkey(cmd as usize - HOTKEY_BASE)),
             _ => None,
         }
-    }
-}
-
-pub(crate) fn set_tabs(hwnd: isize, sources: &[isize], active: isize) {
-    unsafe {
-        let menu = CreateMenu();
-        if menu == 0 {
-            return;
-        }
-        for (i, &source) in sources.iter().enumerate() {
-            let mut text = [0; 64];
-            let len = GetWindowTextW(source, text.as_mut_ptr(), text.len() as i32);
-            let title: String = String::from_utf16_lossy(&text[..len as usize])
-                .chars()
-                .take(12)
-                .collect();
-            let mark = if source == active { "▶ " } else { "" };
-            let label = format!("{mark}{} {}", i + 1, title.replace('&', "&&"));
-            AppendMenuW(menu, 0, i + 1, wide(&label).as_ptr());
-        }
-        AppendMenuW(menu, 0, 0xffff, wide("取出当前窗口").as_ptr());
-        let old = GetMenu(hwnd);
-        if SetMenu(hwnd, menu) == 0 {
-            DestroyMenu(menu);
-        } else if old != 0 {
-            DestroyMenu(old);
-        }
-    }
-}
-
-pub(crate) fn create_live(selector: bool, gate: bool, [x, y, w, h]: [i32; 4]) -> isize {
-    unsafe {
-        let hwnd = CreateWindowExW(
-            if selector { 0x0008_0088 } else { 8 },
-            wide("WinHole.Tray").as_ptr(),
-            wide("WinHole · 活体截图").as_ptr(),
-            if selector || gate {
-                0x8000_0000
-            } else {
-                0x00cf_0000
-            },
-            x,
-            y,
-            w,
-            h,
-            0,
-            0,
-            GetModuleHandleW(null()),
-            std::ptr::null_mut(),
-        );
-        if hwnd != 0 {
-            SetWindowLongW(hwnd, STATUS, if selector { -2 } else { -3 });
-        }
-        hwnd
     }
 }
 
@@ -433,10 +306,6 @@ pub(crate) fn create_frame() -> isize {
 unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
     let result = std::panic::catch_unwind(|| {
         let status = unsafe { GetWindowLongW(hwnd, STATUS) };
-        if matches!(status, -2 | -3) {
-            return super::win::live::message(hwnd, status == -2, msg, wparam, lparam)
-                .unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) });
-        }
         if status == -1 {
             match msg {
                 WM_CLOSE => super::win::close_frame(),
