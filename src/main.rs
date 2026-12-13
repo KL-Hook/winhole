@@ -1,10 +1,9 @@
 //! WinHole：在光标所在窗口上挖一个可透视的孔。
 //!
-//! 默认 F1 开关、F2 反色、F3 暂停，启用时 Esc 退出。滚轮调整半径。
+//! 默认 F1 开关、F3 暂停，启用时 Esc 退出。滚轮调整半径。
 //! F4 在光标屏幕位置固定开孔，再按一次穿透下一层；Shift+F4 撤销最近一次。
 //! 右键单击托盘图标可切换形状、锁定跟随孔、清除固定孔或退出。
-//! 托盘可切换橡皮擦模式；F1 选择窗口后按住左 Shift 移动鼠标，轨迹会自动愈合。
-//! 支持启动参数 --toggle、--invert、--pause、--exit、--radius、--step。
+//! 支持启动参数 --toggle、--pause、--exit、--radius、--step。
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -165,9 +164,8 @@ mod config {
     const MODIFIERS: [(&str, u32); 3] = [("Ctrl", CTRL), ("Alt", 1), ("Shift", SHIFT)];
 
     // 与 HOTKEY id - 1 对齐。
-    const NAMES: [&str; 13] = [
+    const NAMES: [&str; 12] = [
         "toggle",
-        "invert",
         "pause",
         "exit",
         "portal",
@@ -180,9 +178,8 @@ mod config {
         "copy-gate",
         "desktop",
     ];
-    pub const LABELS: [&str; 13] = [
+    pub const LABELS: [&str; NAMES.len()] = [
         "开孔开关",
-        "反色",
         "暂停/恢复",
         "退出/取消",
         "固定开孔",
@@ -198,7 +195,7 @@ mod config {
 
     #[derive(Debug, PartialEq, Eq)]
     pub struct Config {
-        pub keys: [(u32, u32); 13],
+        pub keys: [(u32, u32); NAMES.len()],
         pub radius: i32,
         pub step: i32,
     }
@@ -208,7 +205,6 @@ mod config {
             Self {
                 keys: [
                     (0, 0x70),
-                    (0, 0x71),
                     (0, 0x72),
                     (0, 0x1B),
                     (0, 0x73),
@@ -247,7 +243,7 @@ mod config {
 
         fn merge(text: &str, args: impl IntoIterator<Item = String>) -> Result<Self, String> {
             let mut config = Self::default();
-            let mut explicit = [false; 13];
+            let mut explicit = [false; NAMES.len()];
             let mut set = |name: &str, value: &str| -> Result<(), String> {
                 if name == "radius" || name == "step" {
                     let number = value
@@ -283,6 +279,9 @@ mod config {
                 let (name, value) = line
                     .split_once('=')
                     .ok_or_else(|| format!("winhole.ini 第 {n} 行：应为 名称=值。"))?;
+                if name.trim().eq_ignore_ascii_case("invert") {
+                    continue;
+                }
                 set(&name.trim().to_ascii_lowercase(), value.trim())
                     .map_err(|e| format!("winhole.ini 第 {n} 行：{e}"))?;
             }
@@ -296,8 +295,8 @@ mod config {
                     .ok_or_else(|| format!("{option} 缺少参数值。"))?;
                 set(name, &value)?;
             }
-            // 仅未配置的辅助动作让位，不调整显式绑定或前四个主键。
-            for i in 4..config.keys.len() {
+            // 仅未配置的辅助动作让位，不调整显式绑定或前三个主键。
+            for i in 3..config.keys.len() {
                 if !explicit[i]
                     && config
                         .keys
@@ -779,19 +778,17 @@ mod config {
             assert_eq!(parse(&[]), Ok(Config::default()));
             assert_eq!(
                 parse(&[
-                    "--toggle", " f24 ", "--invert", "F5", "--pause", "F6", "--exit", "esc",
-                    "--radius", "140", "--step", "10"
+                    "--toggle", " f24 ", "--exit", "esc", "--radius", "140", "--step", "10"
                 ]),
                 Ok(Config {
                     keys: [
                         (0, 0x87),
-                        (0, 0x74),
-                        (0, 0x75),
+                        (0, 0x72),
                         (0, 0x1B),
                         (0, 0x73),
                         (4, 0x73),
-                        (2, 0x74),
-                        (2, 0x75),
+                        (0, 0x74),
+                        (0, 0x75),
                         (0, 0x76),
                         (0, 0x77),
                         (0, 0x78),
@@ -809,8 +806,8 @@ mod config {
             assert_eq!(
                 Config::default().keys.map(key_name),
                 [
-                    "F1", "F2", "F3", "Esc", "F4", "Shift+F4", "F5", "F6", "F7", "F8", "F9",
-                    "Shift+F9", "Shift+F5"
+                    "F1", "F3", "Esc", "F4", "Shift+F4", "F5", "F6", "F7", "F8", "F9", "Shift+F9",
+                    "Shift+F5"
                 ]
             );
             for (i, name) in NAMES.iter().enumerate() {
@@ -826,10 +823,10 @@ mod config {
 
         #[test]
         fn conflicts_after_overrides() {
-            assert!(parse(&["--invert", "F5", "--live", "F5"]).is_err());
-            assert!(parse(&["--invert", "F5", "--pause", "Ctrl+F5"]).is_err());
-            let cfg = Config::merge("invert=F1\nstep=1", ["--invert".into(), "F5".into()]).unwrap();
-            assert_eq!(cfg.keys[6], (2, 0x74));
+            assert!(parse(&["--toggle", "F5", "--live", "F5"]).is_err());
+            assert!(parse(&["--toggle", "F5", "--pause", "Ctrl+F5"]).is_err());
+            let cfg = Config::merge("toggle=F3\nstep=1", ["--toggle".into(), "F5".into()]).unwrap();
+            assert_eq!(cfg.keys[5], (2, 0x74));
             assert_eq!(cfg.step, 1);
             assert!(
                 Config::merge("; ok\nstep=0", [])
@@ -847,16 +844,16 @@ mod config {
             assert!(!path.exists());
             ensure_template(&path).unwrap();
             assert_eq!(
-                Config::load_from(&path, ["--invert".into(), "F5".into()]),
-                parse(&["--invert", "F5"])
+                Config::load_from(&path, ["--toggle".into(), "F5".into()]),
+                parse(&["--toggle", "F5"])
             );
             let text = "\u{feff}[WinHole]\r\nradius = 123 ; 注释\ncopy-gate=Alt+Esc\ndesktop=F10";
             fs::write(&path, text).unwrap();
             ensure_template(&path).unwrap();
             let cfg = Config::load_from(&path, ["--desktop".into(), "Ctrl+F11".into()]).unwrap();
             assert_eq!(cfg.radius, 123);
-            assert_eq!(cfg.keys[11], (1, 0x1B));
-            assert_eq!(cfg.keys[12], (2, 0x7A));
+            assert_eq!(cfg.keys[10], (1, 0x1B));
+            assert_eq!(cfg.keys[11], (2, 0x7A));
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
             fs::remove_file(path).unwrap();
             fs::remove_dir(dir).unwrap();
@@ -867,7 +864,7 @@ mod config {
             for args in [
                 ["--exit", "F1"],
                 ["--toggle", "Escape"],
-                ["--invert", "F25"],
+                ["--toggle", "F25"],
                 ["--radius", "0"],
                 ["--step", "8193"],
                 ["--shape", "square"],
@@ -895,154 +892,18 @@ mod config {
     }
 }
 
-#[cfg(any(windows, test))]
-mod eraser {
-    use std::{collections::VecDeque, time::Instant};
-
-    const MAX_MARKS: usize = 256;
-    const HOLD_MS: u128 = 700;
-    const HEAL_MS: u128 = 850;
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    pub struct Mark {
-        pub x: i32,
-        pub y: i32,
-        pub radius: i32,
-        pub rectangular: bool,
-    }
-
-    #[derive(Default)]
-    pub struct Stroke {
-        marks: VecDeque<(Mark, Instant)>,
-        drawing: bool,
-    }
-
-    impl Stroke {
-        pub fn update(&mut self, now: Instant, brush: Option<Mark>) -> Vec<Mark> {
-            while self
-                .marks
-                .front()
-                .is_some_and(|&(_, at)| now.duration_since(at).as_millis() >= HOLD_MS + HEAL_MS)
-            {
-                self.marks.pop_front();
-            }
-            if let Some(brush) = brush {
-                match self.marks.back_mut().filter(|_| self.drawing) {
-                    Some((previous, at)) if *previous == brush => *at = now,
-                    Some((previous, _)) => {
-                        let previous = *previous;
-                        let dx = i64::from(brush.x) - i64::from(previous.x);
-                        let dy = i64::from(brush.y) - i64::from(previous.y);
-                        let spacing = i64::from((previous.radius.min(brush.radius) / 3).max(1));
-                        let steps = ((dx.abs().max(dy.abs()) + spacing - 1) / spacing).max(1);
-                        // 光标跳得太远时只保留末段，避免一次刷新生成过多区域。
-                        for step in (steps - MAX_MARKS as i64 + 1).max(1)..=steps {
-                            let remaining = steps - step;
-                            self.push(
-                                Mark {
-                                    x: (i64::from(brush.x) - dx * remaining / steps) as i32,
-                                    y: (i64::from(brush.y) - dy * remaining / steps) as i32,
-                                    ..brush
-                                },
-                                now,
-                            );
-                        }
-                    }
-                    None => self.push(brush, now),
-                }
-            }
-            self.drawing = brush.is_some();
-            self.marks
-                .iter()
-                .filter_map(|&(mut mark, at)| {
-                    let healing = now.duration_since(at).as_millis().saturating_sub(HOLD_MS);
-                    // 以 32 毫秒为一档更新半径，避免每帧都重建窗口区域。
-                    let left = HEAL_MS - healing / 32 * 32;
-                    mark.radius = (mark.radius as u128 * left / HEAL_MS) as i32;
-                    (mark.radius > 0).then_some(mark)
-                })
-                .collect()
-        }
-
-        fn push(&mut self, mark: Mark, now: Instant) {
-            if self.marks.len() == MAX_MARKS {
-                self.marks.pop_front();
-            }
-            self.marks.push_back((mark, now));
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use std::time::Duration;
-
-        fn brush(x: i32) -> Mark {
-            Mark {
-                x,
-                y: 0,
-                radius: 30,
-                rectangular: false,
-            }
-        }
-
-        #[test]
-        fn joins_samples_but_not_separate_strokes() {
-            let mut stroke = Stroke::default();
-            let now = Instant::now();
-            stroke.update(now, Some(brush(0)));
-            let marks = stroke.update(now, Some(brush(30)));
-            assert_eq!(
-                marks.iter().map(|m| m.x).collect::<Vec<_>>(),
-                [0, 10, 20, 30]
-            );
-            stroke.update(now, None);
-            let marks = stroke.update(now, Some(brush(200)));
-            assert_eq!(marks.len(), 5);
-            assert_eq!(marks[4].x, 200);
-        }
-
-        #[test]
-        fn stationary_brush_stays_open_then_heals() {
-            let mut stroke = Stroke::default();
-            let now = Instant::now();
-            let held = now + Duration::from_millis(HOLD_MS as u64);
-            stroke.update(now, Some(brush(0)));
-            assert_eq!(stroke.update(held, Some(brush(0)))[0].radius, 30);
-            assert!(stroke.update(held + Duration::from_secs(1), None)[0].radius < 30);
-            assert!(
-                stroke
-                    .update(held + Duration::from_secs(2), None)
-                    .is_empty()
-            );
-        }
-
-        #[test]
-        fn large_jumps_are_bounded() {
-            let mut stroke = Stroke::default();
-            let now = Instant::now();
-            stroke.update(now, Some(brush(0)));
-            let marks = stroke.update(now, Some(brush(100_000)));
-            assert_eq!(marks.len(), MAX_MARKS);
-            assert_eq!(marks[MAX_MARKS - 1].x, 100_000);
-        }
-    }
-}
-
 #[cfg(windows)]
 mod win {
     mod capture;
     mod diagnostics;
     pub(crate) mod live;
     use super::{
-        config::{Config, resize, screen_to_region},
-        eraser::{Mark, Stroke},
+        config::{Config, resize},
         tray::{Action, Tray},
     };
     use std::{
         ptr::null,
         sync::{Mutex, MutexGuard},
-        time::Instant,
     };
 
     const TICK_MS: u32 = 16;
@@ -1053,8 +914,6 @@ mod win {
     const WH_MOUSE_LL: i32 = 14;
     const RGN_AND: i32 = 1;
     const RGN_DIFF: i32 = 4;
-    const RGN_COPY: i32 = 5;
-    const VK_LSHIFT: i32 = 0xA0;
     const GA_ROOT: u32 = 2;
     const WM_FOLLOW: u32 = 0x8002;
     const EVENT_FOREGROUND: u32 = 3;
@@ -1077,16 +936,16 @@ mod win {
     const TARGET_PROPERTY: &[u16] = &[
         87, 105, 110, 72, 111, 108, 101, 46, 84, 97, 114, 103, 101, 116, 0,
     ];
-    const HOTKEY_EXIT: usize = 4;
-    const HOTKEY_PORTAL: usize = 5;
-    const HOTKEY_UNDO: usize = 6;
-    const HOTKEY_LIVE: usize = 7;
-    const HOTKEY_BAG: usize = 8;
-    const HOTKEY_GAME: usize = 9;
-    const HOTKEY_POCKET: usize = 10;
-    const HOTKEY_GATE: usize = 11;
-    const HOTKEY_COPY_GATE: usize = 12;
-    const HOTKEY_DESKTOP: usize = 13;
+    const HOTKEY_EXIT: usize = 3;
+    const HOTKEY_PORTAL: usize = 4;
+    const HOTKEY_UNDO: usize = 5;
+    const HOTKEY_LIVE: usize = 6;
+    const HOTKEY_BAG: usize = 7;
+    const HOTKEY_GAME: usize = 8;
+    const HOTKEY_POCKET: usize = 9;
+    const HOTKEY_GATE: usize = 10;
+    const HOTKEY_COPY_GATE: usize = 11;
+    const HOTKEY_DESKTOP: usize = 12;
     const MOD_CONTROL: u32 = 2;
 
     #[repr(C)]
@@ -1241,29 +1100,18 @@ mod win {
         width: i32,
         height: i32,
         radius: i32,
-        inverted: bool,
         rectangular: bool,
-    }
-
-    #[derive(PartialEq, Eq)]
-    enum AppliedRegion {
-        Follow(RegionKey),
-        Eraser {
-            width: i32,
-            height: i32,
-            marks: Vec<Mark>,
-        },
     }
 
     struct Target {
         hwnd: isize,
         original: Option<Region>,
+        backdrop: Option<i32>,
         raised: bool,
         timer: usize,
         hook: isize,
         anchor: Option<Point>,
-        last_region: Option<AppliedRegion>,
-        stroke: Stroke,
+        last_region: Option<RegionKey>,
     }
 
     #[derive(Clone, Copy)]
@@ -1277,6 +1125,7 @@ mod win {
     struct FixedWindow {
         hwnd: isize,
         original: Option<Region>,
+        backdrop: Option<i32>,
         last_rect: Rect,
         holes: Vec<Portal>,
     }
@@ -1292,10 +1141,8 @@ mod win {
         config: Config,
         radius: i32,
         wheel_remainder: i32,
-        inverted: bool,
         paused: bool,
         rectangular: bool,
-        eraser: bool,
         overlay: Option<Overlay>,
         virtual_window: Option<VirtualWindow>,
     }
@@ -1761,10 +1608,8 @@ mod win {
             radius: config.radius,
             config,
             wheel_remainder: 0,
-            inverted: false,
             paused: false,
             rectangular: false,
-            eraser: false,
             overlay: None,
             virtual_window: None,
         });
@@ -1851,21 +1696,12 @@ mod win {
                     s.target.as_ref().is_some_and(|t| t.anchor.is_some()),
                     s.target.is_some(),
                     !s.fixed.is_empty(),
-                    s.eraser,
                     s.overlay.is_some(),
                     s.virtual_window.is_some(),
                 )
             });
-            if let Some((rectangular, locked, active, fixed, eraser, auto, virtual_active)) = status
-            {
-                tray.set_status(
-                    rectangular,
-                    locked,
-                    active,
-                    fixed,
-                    eraser,
-                    (auto, virtual_active),
-                );
+            if let Some((rectangular, locked, active, fixed, auto, virtual_active)) = status {
+                tray.set_status(rectangular, locked, active, fixed, (auto, virtual_active));
             }
         };
         close_frame();
@@ -1900,13 +1736,6 @@ mod win {
                 }
             }
             2 => {
-                if let Some(s) = state().as_mut().filter(|s| s.target.is_some() && !s.eraser) {
-                    s.inverted = !s.inverted;
-                    s.paused = false;
-                }
-                tick();
-            }
-            3 => {
                 if let Some(s) = state().as_mut().filter(|s| s.target.is_some()) {
                     s.paused = !s.paused;
                 }
@@ -2005,28 +1834,11 @@ mod win {
                 }
                 refresh(true);
             }
-            Action::ToggleEraser => {
-                if let Some(s) = state().as_mut() {
-                    s.eraser = !s.eraser;
-                    s.paused = false;
-                    if let Some(t) = &mut s.target {
-                        t.stroke = Stroke::default();
-                    }
-                }
-                refresh(true);
-            }
             Action::ToggleLock => {
                 let previous = state()
                     .as_ref()
-                    .filter(|s| !s.eraser)
                     .and_then(|s| s.target.as_ref())
-                    .map(|t| {
-                        let center = match &t.last_region {
-                            Some(AppliedRegion::Follow(key)) => Some(key.center),
-                            _ => None,
-                        };
-                        (t.anchor, center)
-                    });
+                    .map(|t| (t.anchor, t.last_region.as_ref().map(|key| key.center)));
                 let Some((anchor, center)) = previous else {
                     return;
                 };
@@ -2061,6 +1873,37 @@ mod win {
             }
             Action::ClearPortals => clear_fixed(),
             Action::Exit => unsafe { PostQuitMessage(0) },
+        }
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmGetWindowAttribute(hwnd: isize, attribute: u32, data: *mut i32, size: u32) -> i32;
+        fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, data: *const i32, size: u32) -> i32;
+    }
+
+    // Win11 的系统背景可在应用内容裁掉后仍覆盖洞口。仅修改可以读回原值的属性。
+    const SYSTEM_BACKDROP_TYPE: u32 = 38;
+    const BACKDROP_NONE: i32 = 1;
+    fn suspend_backdrop(hwnd: isize) -> Option<i32> {
+        let mut previous = 0;
+        unsafe {
+            if DwmGetWindowAttribute(hwnd, SYSTEM_BACKDROP_TYPE, &mut previous, 4) < 0
+                || previous == BACKDROP_NONE
+            {
+                return None;
+            }
+            (DwmSetWindowAttribute(hwnd, SYSTEM_BACKDROP_TYPE, &BACKDROP_NONE, 4) >= 0)
+                .then_some(previous)
+        }
+    }
+    fn restore_backdrop(hwnd: isize, previous: Option<i32>) {
+        if let Some(value) = previous
+            && alive(hwnd)
+        {
+            unsafe {
+                DwmSetWindowAttribute(hwnd, SYSTEM_BACKDROP_TYPE, &value, 4);
+            }
         }
     }
 
@@ -2112,18 +1955,19 @@ mod win {
             let raised = timer != 0
                 && (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST == 0)
                 && SetWindowPos(hwnd, -1, 0, 0, 0, 0, TOP_FLAGS) != 0;
+            let backdrop = suspend_backdrop(hwnd);
             if let Some(s) = state().as_mut() {
                 s.radius = s.config.radius;
                 s.paused = false;
                 s.target = Some(Target {
                     hwnd,
                     original,
+                    backdrop,
                     raised,
                     timer,
                     hook,
                     anchor: None,
                     last_region: None,
-                    stroke: Stroke::default(),
                 });
             }
             if timer == 0 || !refresh(false) {
@@ -2157,6 +2001,7 @@ mod win {
                 if t.last_region.is_some() {
                     restore_region(t.hwnd, t.original);
                 }
+                restore_backdrop(t.hwnd, t.backdrop);
                 if alive(t.hwnd) && t.raised {
                     SetWindowPos(t.hwnd, -2, 0, 0, 0, 0, TOP_FLAGS);
                 }
@@ -2173,7 +2018,7 @@ mod win {
             (
                 s.target.is_some() || !s.fixed.is_empty(),
                 s.exit_registered,
-                s.config.keys[3],
+                s.config.keys[HOTKEY_EXIT - 1],
             )
         }) else {
             return;
@@ -2203,6 +2048,7 @@ mod win {
     fn release_fixed(window: FixedWindow) {
         if alive(window.hwnd) {
             restore_region(window.hwnd, window.original);
+            restore_backdrop(window.hwnd, window.backdrop);
             if alive(window.hwnd) {
                 unsafe { RemovePropW(window.hwnd, TARGET_PROPERTY.as_ptr()) };
             }
@@ -2319,12 +2165,14 @@ mod win {
                 let window = FixedWindow {
                     hwnd,
                     original,
+                    backdrop: suspend_backdrop(hwnd),
                     last_rect: rect,
                     holes: vec![hole],
                 };
                 if apply_fixed(&window, rect) {
                     fixed.push(window);
                 } else if alive(hwnd) {
+                    restore_backdrop(hwnd, window.backdrop);
                     unsafe { RemovePropW(hwnd, TARGET_PROPERTY.as_ptr()) };
                 }
             }
@@ -2427,24 +2275,17 @@ mod win {
                     t.original.as_ref().map(|r| r.0),
                     t.anchor,
                     s.radius,
-                    s.inverted,
                     s.rectangular,
                     s.paused,
-                    s.eraser,
                 )
             })
         });
-        let Some((hwnd, original, anchor, radius, inverted, rectangular, paused, eraser)) =
-            snapshot
-        else {
+        let Some((hwnd, original, anchor, radius, rectangular, paused)) = snapshot else {
             return false;
         };
         if !alive(hwnd) {
             disable();
             return false;
-        }
-        if eraser {
-            return refresh_eraser(hwnd, original, radius, rectangular, paused);
         }
         if paused && !force {
             return true;
@@ -2474,14 +2315,13 @@ mod win {
                     }
                 }
             };
-            let key = AppliedRegion::Follow(RegionKey {
+            let key = RegionKey {
                 center,
                 width,
                 height,
                 radius,
-                inverted,
                 rectangular,
-            });
+            };
             if state()
                 .as_ref()
                 .and_then(|s| s.target.as_ref())
@@ -2507,12 +2347,7 @@ mod win {
             {
                 return false;
             }
-            if CombineRgn(
-                region.0,
-                region.0,
-                shape.0,
-                if inverted { RGN_AND } else { RGN_DIFF },
-            ) == 0
+            if CombineRgn(region.0, region.0, shape.0, RGN_DIFF) == 0
                 || !alive(hwnd)
                 || !region.apply(hwnd)
             {
@@ -2523,113 +2358,6 @@ mod win {
             }
             true
         }
-    }
-
-    fn refresh_eraser(
-        hwnd: isize,
-        original: Option<isize>,
-        radius: i32,
-        rectangular: bool,
-        paused: bool,
-    ) -> bool {
-        let Some(rect) = window_rect(hwnd) else {
-            return false;
-        };
-        let mut cursor = Point::default();
-        let brush = unsafe {
-            if !paused
-                && GetAsyncKeyState(VK_LSHIFT) < 0
-                && GetCursorPos(&mut cursor) != 0
-                && (rect.left..rect.right).contains(&cursor.x)
-                && (rect.top..rect.bottom).contains(&cursor.y)
-            {
-                let rtl = GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_LAYOUTRTL != 0;
-                let (x, y) = screen_to_region(
-                    cursor.x,
-                    cursor.y,
-                    if rtl { rect.right } else { rect.left },
-                    rect.top,
-                    rtl,
-                );
-                Some(Mark {
-                    x,
-                    y,
-                    radius,
-                    rectangular,
-                })
-            } else {
-                None
-            }
-        };
-        let width = rect.right - rect.left;
-        let height = rect.bottom - rect.top;
-        let key = {
-            let mut guard = state();
-            let Some(t) = guard.as_mut().and_then(|s| s.target.as_mut()) else {
-                return false;
-            };
-            let marks = t.stroke.update(Instant::now(), brush);
-            // 窗口已恢复时，尺寸变化无需再次应用区域。
-            let (width, height) = if marks.is_empty() {
-                (0, 0)
-            } else {
-                (width, height)
-            };
-            if marks.is_empty() && t.last_region.is_none() {
-                return true;
-            }
-            let key = AppliedRegion::Eraser {
-                width,
-                height,
-                marks,
-            };
-            if t.last_region.as_ref() == Some(&key) {
-                return true;
-            }
-            key
-        };
-        let AppliedRegion::Eraser { marks, .. } = &key else {
-            unreachable!();
-        };
-        let applied = unsafe {
-            if marks.is_empty() && original.is_none() {
-                alive(hwnd) && SetWindowRgn(hwnd, 0, 1) != 0
-            } else {
-                let Some(region) = Region::new(CreateRectRgn(0, 0, width, height)) else {
-                    return false;
-                };
-                if let Some(original) = original {
-                    let mode = if marks.is_empty() { RGN_COPY } else { RGN_AND };
-                    if CombineRgn(region.0, original, region.0, mode) == 0 {
-                        return false;
-                    }
-                }
-                for &Mark {
-                    x,
-                    y,
-                    radius,
-                    rectangular,
-                } in marks
-                {
-                    let shape = if rectangular {
-                        CreateRectRgn(x - radius, y - radius, x + radius, y + radius)
-                    } else {
-                        CreateEllipticRgn(x - radius, y - radius, x + radius, y + radius)
-                    };
-                    let Some(shape) = Region::new(shape) else {
-                        return false;
-                    };
-                    if CombineRgn(region.0, region.0, shape.0, RGN_DIFF) == 0 {
-                        return false;
-                    }
-                }
-                alive(hwnd) && region.apply(hwnd)
-            }
-        };
-        if applied && let Some(t) = state().as_mut().and_then(|s| s.target.as_mut()) {
-            t.last_region = Some(key);
-        }
-        applied
     }
 
     unsafe extern "system" fn mouse_proc(code: i32, wparam: usize, lparam: isize) -> isize {

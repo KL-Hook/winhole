@@ -132,6 +132,47 @@ impl Session {
         unsafe {
             ShowWindow(source, 4);
         }
+        // 用自建窗口验证真实命中区域，避免只检查预览计数而漏掉基础开孔回归。
+        let Some(rect) = window_rect(source) else {
+            return 1;
+        };
+        let center = Point {
+            x: (rect.left + rect.right) / 2,
+            y: (rect.top + rect.bottom) / 2,
+        };
+        let window = FixedWindow {
+            hwnd: source,
+            original: None,
+            backdrop: suspend_backdrop(source),
+            last_rect: rect,
+            holes: vec![Portal {
+                id: 1,
+                center,
+                radius: 40,
+                rectangular: false,
+            }],
+        };
+        let marked = unsafe {
+            SetPropW(
+                source,
+                TARGET_PROPERTY.as_ptr(),
+                std::process::id() as isize,
+            ) != 0
+        };
+        let open = marked
+            && apply_fixed(&window, rect)
+            && pump(60)
+            && unsafe { GetAncestor(WindowFromPoint(center), GA_ROOT) != source };
+        release_fixed(window);
+        if !open || !pump(60) || unsafe { GetAncestor(WindowFromPoint(center), GA_ROOT) != source }
+        {
+            log("hole_hit_test_failed");
+            unsafe {
+                crate::tray::DestroyWindow(source);
+            }
+            return 1;
+        }
+        log("hole_hit_test_passed");
         let mut passed = 0;
         for round in 1..=rounds {
             let mut windows = Vec::new();

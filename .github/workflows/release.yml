@@ -40,6 +40,14 @@ jobs:
         env:
           RUSTFLAGS: '-C target-feature=+crt-static'
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Verify Windows metadata
+        shell: pwsh
+        run: |
+          $exe = Get-Item target/x86_64-pc-windows-msvc/release/winhole.exe
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($exe.VersionInfo.ProductName -ne 'WinHole' -or $exe.VersionInfo.FileVersion -ne $version) {
+            throw 'Unexpected WinHole product name or file version'
+          }
       - name: Stage and hash
         run: |
           mkdir -p dist
@@ -63,6 +71,9 @@ jobs:
         with:
           name: winhole
           path: dist
+      - name: Verify downloaded executable
+        working-directory: dist
+        run: sha256sum --check --strict winhole.exe.sha256
       - uses: softprops/action-gh-release@v2
         with:
           fail_on_unmatched_files: true

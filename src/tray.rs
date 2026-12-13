@@ -6,7 +6,6 @@ use std::ptr::null;
 pub enum Action {
     ToggleShape,
     ToggleLock,
-    ToggleEraser,
     ToggleAutoFollow,
     ToggleVirtual,
     ClearPortals,
@@ -35,7 +34,6 @@ const RECTANGULAR: i32 = 1;
 const LOCKED: i32 = 2;
 const ACTIVE: i32 = 4;
 const FIXED: i32 = 8;
-const ERASER: i32 = 16;
 const AUTO_FOLLOW: i32 = 32;
 const VIRTUAL: i32 = 64;
 
@@ -210,7 +208,6 @@ impl Tray {
         locked: bool,
         active: bool,
         fixed: bool,
-        eraser: bool,
         containers: (bool, bool),
     ) {
         let (auto_follow, virtual_active) = containers;
@@ -218,7 +215,6 @@ impl Tray {
             | (locked as i32 * LOCKED)
             | (active as i32 * ACTIVE)
             | (fixed as i32 * FIXED)
-            | (eraser as i32 * ERASER)
             | (auto_follow as i32 * AUTO_FOLLOW)
             | (virtual_active as i32 * VIRTUAL);
         unsafe {
@@ -249,8 +245,10 @@ fn notify(hwnd: isize, operation: u32) -> bool {
         if operation == NIM_ADD {
             data.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             data.callback_message = WM_TRAY;
-            // 系统共享图标，无需 DestroyIcon。
-            data.icon = LoadIconW(0, IDI_APPLICATION as *const u16);
+            data.icon = LoadIconW(GetModuleHandleW(null()), 101 as *const u16);
+            if data.icon == 0 {
+                data.icon = LoadIconW(0, IDI_APPLICATION as *const u16);
+            }
             if data.icon == 0 {
                 return false;
             }
@@ -282,25 +280,13 @@ fn popup(hwnd: isize) -> Option<Action> {
         }
         let status = GetWindowLongW(hwnd, STATUS);
         let checked = |bit| if status & bit != 0 { MF_CHECKED } else { 0 };
-        let eraser = status & ERASER != 0;
-        let lock = checked(LOCKED)
-            | if status & ACTIVE == 0 || eraser {
-                MF_GRAYED
-            } else {
-                0
-            };
+        let lock = checked(LOCKED) | if status & ACTIVE == 0 { MF_GRAYED } else { 0 };
         let menu = CreatePopupMenu();
         if menu == 0 {
             return None;
         }
         AppendMenuW(menu, checked(RECTANGULAR), 1, wide("矩形孔").as_ptr());
         AppendMenuW(menu, lock, 2, wide("锁定跟随孔").as_ptr());
-        AppendMenuW(
-            menu,
-            checked(ERASER),
-            5,
-            wide("橡皮擦模式（按住左 Shift 涂抹）").as_ptr(),
-        );
         AppendMenuW(
             menu,
             checked(AUTO_FOLLOW),
@@ -317,14 +303,14 @@ fn popup(hwnd: isize) -> Option<Action> {
         AppendMenuW(menu, clear, 4, wide("清除所有固定孔").as_ptr());
         let shortcuts = super::win::shortcut_labels();
         // 开孔、截图、窗口管理、传送门；退出沿用原菜单项。
-        for group in [&[1, 2, 3, 5, 6][..], &[7, 13], &[8, 9, 10], &[11, 12]] {
+        for group in [&[1, 2, 4, 5][..], &[6, 12], &[7, 8, 9], &[10, 11]] {
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             for &id in group {
                 let Some((_, title)) = shortcuts.iter().find(|(key, _)| *key == id) else {
                     continue;
                 };
                 let mut label = title.clone();
-                if matches!(id, 1 | 5 | 8 | 9 | 10 | 11 | 12) {
+                if matches!(id, 1 | 4 | 7..=11) {
                     let pos = label.find('\t').unwrap_or(label.len());
                     label.insert_str(pos, "（2 秒后）");
                 }
@@ -355,7 +341,6 @@ fn popup(hwnd: isize) -> Option<Action> {
             2 => Some(Action::ToggleLock),
             3 => Some(Action::Exit),
             4 => Some(Action::ClearPortals),
-            5 => Some(Action::ToggleEraser),
             6 => Some(Action::ToggleAutoFollow),
             7 => Some(Action::ToggleVirtual),
             11 => Some(Action::Stats),
