@@ -630,7 +630,10 @@ mod win {
     fn suspend_backdrop(hwnd: isize, following: bool) -> Backdrop {
         let mut class = [0u16; 64];
         let len = unsafe { GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32) } as usize;
-        let explorer = class[..len].iter().copied().eq("CabinetWClass".encode_utf16());
+        let explorer = class[..len]
+            .iter()
+            .copied()
+            .eq("CabinetWClass".encode_utf16());
         if explorer && !following {
             return Backdrop::default();
         }
@@ -1108,7 +1111,10 @@ mod win {
                 return true;
             }
             let Some(shape) = Region::new(CreateEllipticRgn(
-                x - radius, y - radius, x + radius, y + radius,
+                x - radius,
+                y - radius,
+                x + radius,
+                y + radius,
             )) else {
                 return false;
             };
