@@ -143,6 +143,22 @@ mod config {
         );
     }
 
+    pub fn stress_rounds(mut args: impl Iterator<Item = String>) -> Option<u32> {
+        let n = match args.next() {
+            Some(s) => s.parse().ok()?,
+            None => 50,
+        };
+        ((1..=1000).contains(&n) && args.next().is_none()).then_some(n)
+    }
+    #[test]
+    fn stress_limits() {
+        let parse = |s: &str| stress_rounds(s.split_whitespace().map(str::to_owned));
+        assert_eq!(parse(""), Some(50));
+        assert_eq!(parse("1000"), Some(1000));
+        for s in ["0", "1001", "-1", "x", "2 3"] {
+            assert_eq!(parse(s), None);
+        }
+    }
     pub const MAX_RADIUS: i32 = 8192;
     const CTRL: u32 = 2;
     const SHIFT: u32 = 4;
@@ -1016,6 +1032,7 @@ mod eraser {
 #[cfg(windows)]
 mod win {
     mod capture;
+    mod diagnostics;
     pub(crate) mod live;
     use super::{
         config::{Config, resize, screen_to_region},
@@ -1679,7 +1696,13 @@ mod win {
         }
         let _instance = Instance(instance);
         if error == 183 {
-            return 0;
+            return if std::env::args_os().nth(1).as_deref()
+                == Some(std::ffi::OsStr::new("--stress"))
+            {
+                3
+            } else {
+                0
+            };
         } // ERROR_ALREADY_EXISTS
 
         unsafe {
@@ -1688,20 +1711,42 @@ mod win {
                 SetThreadDpiAwarenessContext(-3);
             }
         }
-        live::recover_storage();
+        let stress =
+            std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--stress"));
         if watcher {
+            live::recover_storage();
             return 0;
         }
+        let rounds = if stress {
+            match crate::config::stress_rounds(
+                std::env::args_os()
+                    .skip(2)
+                    .map(|v| v.to_string_lossy().into_owned()),
+            ) {
+                Some(n) => Some(n),
+                None => return 2,
+            }
+        } else {
+            None
+        };
+        let diagnostics = diagnostics::Session::start(stress);
+        if !stress {
+            live::recover_storage();
+        }
         // 先恢复窗口，配置错误不能阻断守护进程。
-        let config = match Config::load(
-            std::env::args_os()
-                .skip(1)
-                .map(|s| s.to_string_lossy().into_owned()),
-        ) {
-            Ok(c) => c,
-            Err(message) => {
-                fail(&message);
-                return 1;
+        let config = if stress {
+            Config::default()
+        } else {
+            match Config::load(
+                std::env::args_os()
+                    .skip(1)
+                    .map(|s| s.to_string_lossy().into_owned()),
+            ) {
+                Ok(c) => c,
+                Err(message) => {
+                    fail(&message);
+                    return 1;
+                }
             }
         };
         let keys = config.keys;
@@ -1723,10 +1768,16 @@ mod win {
             overlay: None,
             virtual_window: None,
         });
-        let Some(tray) = Tray::new() else {
+        let Some(tray) = Tray::new(stress) else {
+            if stress {
+                return 1;
+            }
             fail("无法创建 WinHole 托盘窗口。");
             return 1;
         };
+        if let Some(n) = rounds {
+            return diagnostics.stress(n);
+        }
         let defaults = Config::default();
         for (index, &(mods, key)) in keys.iter().enumerate() {
             let id = index + 1;
@@ -1761,6 +1812,7 @@ mod win {
                     handle_hotkey(msg.wparam)
                 }
                 WM_FOLLOW if msg.hwnd == 0 => update_overlay(Some((msg.wparam, msg.lparam))),
+                WM_TIMER if msg.hwnd == 0 && diagnostics.tick(msg.wparam) => {}
                 WM_TIMER if msg.hwnd == 0 && live::refresh(msg.wparam) => {}
                 WM_TIMER if msg.hwnd == 0 => {
                     let pending = state().as_ref().and_then(|s| s.pending_action);

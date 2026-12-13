@@ -47,12 +47,12 @@ sha256sum "$exe"
 | 本次构建 | 文件大小 | VC++ 运行库依赖 |
 |---|---:|---|
 | 动态链接版（已覆盖） | 179,712 字节 | `VCRUNTIME140.dll` |
-| 静态链接便携版 | 473,088 字节（462 KiB） | 导入表中未发现 |
+| 静态链接便携版 | 483,840 字节（472.5 KiB） | 导入表中未发现 |
 
 本次便携版 SHA-256（用于比对复制前后的同一文件，重新编译后可能变化）：
 
 ```text
-16567869098470202836690b06561a81c1bc82060cf69d4f32864032ca531bfc
+ac648f900a81b7409abf7ff7630d4c2df6fb1b19f1d1e20ff4be389a4b8adb10
 ```
 
 本次直接导入的系统库：`KERNEL32.dll`、`SHELL32.dll`、`USER32.dll`、`dwmapi.dll`、`GDI32.dll`、`d3d11.dll`、`d2d1.dll`、`api-ms-win-core-winrt-l1-1-0.dll`、`combase.dll`、`oleaut32.dll`、`bcryptprimitives.dll`、`ntdll.dll`、`api-ms-win-core-synch-l1-2-0.dll`。
@@ -110,12 +110,26 @@ step=10
 
 ## 四、验证范围与注意事项
 
-本次 Linux 主机单元测试 26/26 通过，Windows x64 编译检查和发布版链接通过。上述结果不等于 Windows 桌面交互测试通过。
+本次 Linux 主机单元测试 27/27 通过，Windows x64 编译检查和发布版链接通过。上述结果不等于 Windows 桌面交互测试通过。
 
 - **捕获方式：** F5 绑定起点所在窗口，F7 和 F9 也优先使用 Windows Graphics Capture（WGC）。同源预览共享会话及 D3D11 纹理，独立裁剪、缩放和渲染。窗口捕获失败时尝试 DWM，背包和口袋继续使用 DWM。
 - **桌面范围：** Shift + F5 在一个屏幕按下鼠标，拖到另一屏松开。WGC 分别获取与选区相交的显示器整帧，按桌面像素坐标裁剪并拼接。错位排列的空隙显示为黑色，各屏取帧不同步。仅初始选区涉及的屏幕参与捕获，移到其他屏幕需重新框选。跨屏布局在显示器标识或排列变化后跳过恢复。需要 Windows 10 1903 或更新系统、可用的 WGC 和硬件 D3D11。桌面模式不回退到单窗口缩略图。最小化、独占全屏或受保护内容可能停更或黑屏。
 - **输入限制：** 鼠标和普通按键通过 Win32 消息转发。部分应用不接受后台消息，输入法、组合键及游戏原始输入不保证可用。
 - **收纳保护：** 首次收纳时，同一个 EXE 会启动带 `--watch-storage` 参数的守护进程。背包和口袋先把位置和显示状态记录到源窗口属性，再将窗口移至屏幕外。主进程退出后，守护进程尝试恢复仍带标记的窗口。若两个进程都被结束，在同一桌面重新启动 WinHole 可再次尝试恢复。源窗口已销毁、无响应或权限不足时无法保证恢复。请优先通过托盘退出。
+
+### Windows 自动化压力测试与诊断
+
+先退出普通实例，在交互式 Windows 桌面中用 PowerShell 运行：
+
+```powershell
+$p = Start-Process .\winhole.exe -ArgumentList '--stress','50' -Wait -PassThru
+$p.ExitCode
+Get-Content "$env:LOCALAPPDATA\WinHole\Diagnostics\runtime.log" -Tail 8
+```
+
+默认 50 轮，支持 1–1000。仅使用自建源窗口，每轮创建普通预览、圆形和矩形传送门，再销毁并检查预览登记数归零。窗口可见，测试期间不要手动操作。返回 0 表示生命周期检查通过；1 为运行失败，2 参数错误，3 已有实例，4 基线采样或结果写入失败。查看每轮 active、released 和最终 stress_end；DWM 回退也可通过，不验证画面正确性或断言无泄漏。
+
+正常模式每 10 秒采样，日志记录 Unix 毫秒时间、PID、工作集及私有内存（KiB）、累计 CPU 毫秒、句柄、GDI、USER 对象和预览计数。日志约 2 MiB 时轮换，仅保留上一份。panic 记录源码行号；异常中断留下 running 标记，下次启动记录 previous_unclean_exit，不能据此确定崩溃原因。没有内存转储，不上传日志。
 
 ### 刷新与恢复
 

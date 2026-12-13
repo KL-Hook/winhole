@@ -152,7 +152,7 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub fn new() -> Option<Self> {
+    pub fn new(stress: bool) -> Option<Self> {
         let class = wide("WinHole.Tray");
         unsafe {
             let instance = GetModuleHandleW(null());
@@ -195,6 +195,9 @@ impl Tray {
                 class,
                 _thread_bound: PhantomData,
             };
+            if stress {
+                return Some(tray);
+            }
             let message = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
             SetWindowLongW(hwnd, TASKBAR_CREATED, message as i32);
             notify(hwnd, NIM_ADD).then_some(tray)
@@ -251,7 +254,11 @@ fn notify(hwnd: isize, operation: u32) -> bool {
             if data.icon == 0 {
                 return false;
             }
-            for (unit, ch) in data.tip.iter_mut().zip("WinHole".encode_utf16()) {
+            for (unit, ch) in data
+                .tip
+                .iter_mut()
+                .zip(concat!("WinHole v", env!("CARGO_PKG_VERSION")).encode_utf16())
+            {
                 *unit = ch;
             }
         }

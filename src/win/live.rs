@@ -161,6 +161,7 @@ impl Preview {
             return false;
         }
         capture::detach(hwnd);
+        diagnostics::log("capture_failure");
         let Some(ms) = crate::config::retry_ms(self.failures) else {
             return self.fallback(hwnd);
         };
@@ -419,6 +420,24 @@ fn open_view(
     activate: bool,
 ) -> Result<isize, &'static str> {
     create_view(source, crop, bounds, title, activate, None)
+}
+
+pub(super) fn stress_view(source: isize, i: i32) -> Result<isize, &'static str> {
+    create_view(
+        Target::Window(source),
+        FULL,
+        [380 + i * 70, 100 + i * 70, 260, 200],
+        "压力测试",
+        false,
+        match i {
+            0 => None,
+            1 => Some(false),
+            _ => Some(true),
+        },
+    )
+}
+pub(super) fn counts() -> (usize, usize) {
+    PREVIEWS.with_borrow(|a| (a.len(), a.values().filter(|v| v.thumbnail == 0).count()))
 }
 
 pub(super) fn gate(copy: bool) {
