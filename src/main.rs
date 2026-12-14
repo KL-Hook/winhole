@@ -673,12 +673,11 @@ mod win {
             }
         }
         let radius = state().as_ref().map(|s| s.radius);
-        if let (Some(dir), Some(radius)) = (settings_dir, radius.filter(|&r| r != initial_radius)) {
-            if let Err(error) = std::fs::create_dir_all(&dir)
+        if let (Some(dir), Some(radius)) = (settings_dir, radius.filter(|&r| r != initial_radius))
+            && let Err(error) = std::fs::create_dir_all(&dir)
                 .and_then(|_| std::fs::write(dir.join("radius.txt"), radius.to_string()))
-            {
-                fail(&format!("无法保存孔洞大小：{error}"));
-            }
+        {
+            fail(&format!("无法保存孔洞大小：{error}"));
         }
         i32::from(result < 0)
     }
