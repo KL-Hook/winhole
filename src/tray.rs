@@ -5,7 +5,10 @@ use std::ptr::null;
 
 pub enum Action {
     ToggleVirtual,
+    ToggleAutoWindowMode,
     ClearPortals,
+    SetIdleTimeout(u32),
+    SetIdleMode(u8),
     Exit,
 }
 const WM_CLOSE: u32 = 0x0010;
@@ -24,6 +27,7 @@ const STATUS: i32 = 0;
 const TASKBAR_CREATED: i32 = 4;
 const FIXED: i32 = 1;
 const VIRTUAL: i32 = 2;
+const AUTO_WINDOW: i32 = 4;
 #[repr(C)]
 struct WndClassW {
     style: u32,
@@ -182,8 +186,25 @@ impl Tray {
         }
     }
 
-    pub fn set_status(&self, fixed: bool, virtual_active: bool) {
-        let status = (fixed as i32 * FIXED) | (virtual_active as i32 * VIRTUAL);
+    pub fn set_status(
+        &self,
+        fixed: bool,
+        virtual_active: bool,
+        idle_timeout_secs: u32,
+        auto_window_mode: bool,
+        idle_mode: u8,
+    ) {
+        let timeout = match idle_timeout_secs {
+            20 => 0,
+            40 => 1,
+            180 => 3,
+            _ => 2,
+        };
+        let status = (fixed as i32 * FIXED)
+            | (virtual_active as i32 * VIRTUAL)
+            | (auto_window_mode as i32 * AUTO_WINDOW)
+            | (timeout << 3)
+            | ((idle_mode as i32) << 5);
         unsafe {
             if GetWindowLongW(self.hwnd, STATUS) != status {
                 SetWindowLongW(self.hwnd, STATUS, status);
@@ -231,6 +252,7 @@ fn notify(hwnd: isize, operation: u32) -> bool {
 fn popup(hwnd: isize) -> Option<Action> {
     const MF_CHECKED: u32 = 0x08;
     const MF_GRAYED: u32 = 0x01;
+    const MF_POPUP: u32 = 0x10;
     const MF_SEPARATOR: u32 = 0x0800;
     const TPM_RIGHTBUTTON: u32 = 0x02;
     const TPM_NONOTIFY: u32 = 0x80;
@@ -242,17 +264,79 @@ fn popup(hwnd: isize) -> Option<Action> {
             return None;
         }
         let status = GetWindowLongW(hwnd, STATUS);
-        let checked = |bit| if status & bit != 0 { MF_CHECKED } else { 0 };
+        let checked = |selected| if selected { MF_CHECKED } else { 0 };
         let menu = CreatePopupMenu();
-        if menu == 0 {
+        let idle_menu = CreatePopupMenu();
+        let timeout_menu = CreatePopupMenu();
+        if menu == 0 || idle_menu == 0 || timeout_menu == 0 {
+            for handle in [menu, idle_menu, timeout_menu] {
+                if handle != 0 {
+                    DestroyMenu(handle);
+                }
+            }
             return None;
         }
+
         AppendMenuW(
             menu,
-            checked(VIRTUAL),
+            checked(status & VIRTUAL != 0),
             7,
             wide("虚拟窗口（绑定下一个前台主窗口）").as_ptr(),
         );
+        AppendMenuW(
+            menu,
+            checked(status & AUTO_WINDOW != 0),
+            8,
+            wide("大屏自动虚拟化（超过 80%）").as_ptr(),
+        );
+
+        let idle_mode = (status >> 5) & 3;
+        for (id, mode, text) in [
+            (30, 0, "关闭"),
+            (31, 1, "仅大屏窗口（超过 80%）"),
+            (32, 2, "所有窗口"),
+        ] {
+            AppendMenuW(
+                idle_menu,
+                checked(idle_mode == mode),
+                id,
+                wide(text).as_ptr(),
+            );
+        }
+        AppendMenuW(idle_menu, MF_SEPARATOR, 0, null());
+        let timeout = (status >> 3) & 3;
+        for (id, index, text) in [
+            (20, 0, "20 秒"),
+            (21, 1, "40 秒"),
+            (22, 2, "1 分钟"),
+            (23, 3, "3 分钟"),
+        ] {
+            AppendMenuW(
+                timeout_menu,
+                checked(timeout == index),
+                id,
+                wide(text).as_ptr(),
+            );
+        }
+        AppendMenuW(
+            idle_menu,
+            MF_POPUP,
+            timeout_menu as usize,
+            wide("计时时间").as_ptr(),
+        );
+        let mode_text = match idle_mode {
+            1 => "仅大屏窗口",
+            2 => "所有窗口",
+            _ => "关闭",
+        };
+        AppendMenuW(
+            menu,
+            MF_POPUP,
+            idle_menu as usize,
+            wide(&format!("无操作虚拟化（{mode_text}）")).as_ptr(),
+        );
+
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
         let clear = if status & FIXED == 0 { MF_GRAYED } else { 0 };
         AppendMenuW(menu, clear, 4, wide("清除所有固定孔").as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -274,6 +358,14 @@ fn popup(hwnd: isize) -> Option<Action> {
             3 => Some(Action::Exit),
             4 => Some(Action::ClearPortals),
             7 => Some(Action::ToggleVirtual),
+            8 => Some(Action::ToggleAutoWindowMode),
+            20 => Some(Action::SetIdleTimeout(20)),
+            21 => Some(Action::SetIdleTimeout(40)),
+            22 => Some(Action::SetIdleTimeout(60)),
+            23 => Some(Action::SetIdleTimeout(180)),
+            30 => Some(Action::SetIdleMode(0)),
+            31 => Some(Action::SetIdleMode(1)),
+            32 => Some(Action::SetIdleMode(2)),
             _ => None,
         }
     }
@@ -308,7 +400,7 @@ unsafe extern "system" fn wndproc(hwnd: isize, msg: u32, wparam: usize, lparam: 
         let status = unsafe { GetWindowLongW(hwnd, STATUS) };
         if status == -1 {
             match msg {
-                WM_CLOSE => super::win::close_frame(),
+                WM_CLOSE => super::win::close_frame_instance(hwnd),
                 0x0113 if wparam == 1 => super::win::frame_tick(hwnd),
                 0x0003 | 0x0005 => {
                     unsafe { PostMessageW(hwnd, 0x0113, 1, 0) };

@@ -136,6 +136,20 @@ mod win {
         extra: usize,
     }
 
+    #[repr(C)]
+    struct LastInputInfo {
+        size: u32,
+        time: u32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfo {
+        size: u32,
+        monitor: Rect,
+        work: Rect,
+        flags: u32,
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, vk: u32) -> i32;
@@ -163,6 +177,12 @@ mod win {
         fn GetShellWindow() -> isize;
         fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
         fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+        fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+        fn GetLastInputInfo(info: *mut LastInputInfo) -> i32;
+        fn EnumWindows(
+            callback: unsafe extern "system" fn(isize, isize) -> i32,
+            data: isize,
+        ) -> i32;
         fn GetClassNameW(hwnd: isize, name: *mut u16, count: i32) -> i32;
         fn GetForegroundWindow() -> isize;
         fn IsWindowVisible(hwnd: isize) -> i32;
@@ -202,6 +222,7 @@ mod win {
         fn CreateMutexW(attributes: *const (), owned: i32, name: *const u16) -> isize;
         fn GetLastError() -> u32;
         fn GetCurrentThreadId() -> u32;
+        fn GetTickCount() -> u32;
         fn CloseHandle(handle: isize) -> i32;
         fn GetModuleHandleW(name: *const u16) -> isize;
     }
@@ -287,7 +308,11 @@ mod win {
         target: Option<Target>,
         radius: i32,
         wheel_remainder: i32,
-        virtual_window: Option<VirtualWindow>,
+        virtual_windows: Vec<VirtualWindow>,
+        idle_timeout_secs: u32,
+        idle_mode: u8,
+        auto_window_mode: bool,
+        idle_protected: bool,
     }
 
     #[repr(C)]
@@ -337,18 +362,24 @@ mod win {
         wide("WinHole.VirtualFrame")
     }
 
-    fn start_virtual() -> Option<VirtualWindow> {
+    fn start_virtual(target: isize) -> Option<VirtualWindow> {
         unsafe {
+            if target != 0 && !eligible(target) {
+                return None;
+            }
             let frame = super::tray::create_frame();
             if frame == 0 {
                 return None;
             }
-            let session = VirtualWindow {
+            let mut session = VirtualWindow {
                 frame,
                 target: 0,
                 placement: Placement::default(),
                 last: None,
             };
+            if target != 0 && session.bind(target).is_err() {
+                return None;
+            }
             if SetTimer(frame, 1, 40, 0) == 0 {
                 return None;
             }
@@ -358,6 +389,22 @@ mod win {
     }
 
     impl VirtualWindow {
+        fn bind(&mut self, hwnd: isize) -> Result<(), &'static str> {
+            unsafe {
+                self.placement.length = size_of::<Placement>() as u32;
+                if GetWindowPlacement(hwnd, &mut self.placement) == 0
+                    || SetPropW(hwnd, virtual_property().as_ptr(), self.frame) == 0
+                {
+                    return Err("无法绑定窗口，请选择同权限的普通应用。");
+                }
+                self.target = hwnd;
+                if IsZoomed(hwnd) != 0 {
+                    ShowWindow(hwnd, 9);
+                }
+                Ok(())
+            }
+        }
+
         fn sync(&mut self) -> Result<(), &'static str> {
             unsafe {
                 let fg = GetForegroundWindow();
@@ -365,16 +412,7 @@ mod win {
                     if !eligible(fg) {
                         return Ok(());
                     }
-                    self.placement.length = size_of::<Placement>() as u32;
-                    if GetWindowPlacement(fg, &mut self.placement) == 0
-                        || SetPropW(fg, virtual_property().as_ptr(), self.frame) == 0
-                    {
-                        return Err("无法绑定窗口，请选择同权限的普通应用。");
-                    }
-                    self.target = fg;
-                    if IsZoomed(fg) != 0 {
-                        ShowWindow(fg, 9);
-                    }
+                    self.bind(fg)?;
                 }
                 if GetPropW(self.target, virtual_property().as_ptr()) != self.frame {
                     return Err("");
@@ -456,13 +494,14 @@ mod win {
     }
 
     pub(super) fn frame_tick(frame: isize) {
-        let session = state().as_mut().and_then(|s| s.virtual_window.take());
+        let session = state().as_mut().and_then(|s| {
+            let index = s.virtual_windows.iter().position(|v| v.frame == frame)?;
+            Some(s.virtual_windows.remove(index))
+        });
         let Some(mut session) = session else {
             return;
         };
-        if frame == session.frame
-            && let Err(error) = session.sync()
-        {
+        if let Err(error) = session.sync() {
             drop(session);
             if !error.is_empty() {
                 fail(error);
@@ -470,13 +509,127 @@ mod win {
             return;
         }
         if let Some(s) = state().as_mut() {
-            s.virtual_window = Some(session);
+            s.virtual_windows.push(session);
         }
     }
 
-    pub(super) fn close_frame() {
-        let session = state().as_mut().and_then(|s| s.virtual_window.take());
+    fn idle_milliseconds() -> Option<u32> {
+        let mut info = LastInputInfo {
+            size: size_of::<LastInputInfo>() as u32,
+            time: 0,
+        };
+        unsafe {
+            (GetLastInputInfo(&mut info) != 0).then(|| GetTickCount().wrapping_sub(info.time))
+        }
+    }
+
+    fn work_area(hwnd: isize) -> Option<Rect> {
+        let mut info = MonitorInfo {
+            size: size_of::<MonitorInfo>() as u32,
+            monitor: Rect::default(),
+            work: Rect::default(),
+            flags: 0,
+        };
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, 2);
+            (monitor != 0 && GetMonitorInfoW(monitor, &mut info) != 0).then_some(info.work)
+        }
+    }
+
+    fn large_window(hwnd: isize) -> bool {
+        let (Some(window), Some(work)) = (window_rect(hwnd), work_area(hwnd)) else {
+            return false;
+        };
+        let window_area =
+            i64::from(window.right - window.left) * i64::from(window.bottom - window.top);
+        let work_area = i64::from(work.right - work.left) * i64::from(work.bottom - work.top);
+        work_area > 0 && window_area * 5 > work_area * 4
+    }
+
+    unsafe extern "system" fn collect_window(hwnd: isize, data: isize) -> i32 {
+        let request = unsafe { &mut *(data as *mut (bool, Vec<isize>)) };
+        if (request.0 || large_window(hwnd)) && eligible(hwnd) {
+            request.1.push(hwnd);
+        }
+        1
+    }
+
+    fn virtualize_windows(all: bool) {
+        let mut request = (all, Vec::new());
+        unsafe {
+            EnumWindows(
+                collect_window,
+                &mut request as *mut (bool, Vec<isize>) as isize,
+            )
+        };
+        let windows = request.1;
+        if windows.is_empty() {
+            return;
+        }
+        disable();
+        clear_fixed();
+        for hwnd in windows {
+            if let Some(session) = start_virtual(hwnd)
+                && let Some(s) = state().as_mut()
+            {
+                s.virtual_windows.push(session);
+            }
+        }
+    }
+
+    fn protection_tick() {
+        let Some((auto, timeout_secs, idle_mode, already_protected)) = state().as_ref().map(|s| {
+            (
+                s.auto_window_mode,
+                s.idle_timeout_secs,
+                s.idle_mode,
+                s.idle_protected,
+            )
+        }) else {
+            return;
+        };
+        if auto {
+            virtualize_windows(false);
+        }
+        if idle_mode == 0 || timeout_secs == 0 {
+            if let Some(s) = state().as_mut() {
+                s.idle_protected = false;
+            }
+            return;
+        }
+        let timeout_ms = timeout_secs.saturating_mul(1000);
+        let Some(elapsed) = idle_milliseconds() else {
+            return;
+        };
+        if elapsed < timeout_ms {
+            if let Some(s) = state().as_mut() {
+                s.idle_protected = false;
+            }
+            return;
+        }
+        if already_protected {
+            return;
+        }
+        if let Some(s) = state().as_mut() {
+            s.idle_protected = true;
+        }
+        CHORD.with(|chord| *chord.borrow_mut() = Chord::default());
+        virtualize_windows(idle_mode == 2);
+    }
+
+    pub(super) fn close_frame_instance(frame: isize) {
+        let session = state().as_mut().and_then(|s| {
+            let index = s.virtual_windows.iter().position(|v| v.frame == frame)?;
+            Some(s.virtual_windows.remove(index))
+        });
         drop(session);
+    }
+
+    pub(super) fn close_frame() {
+        let sessions = state()
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.virtual_windows));
+        drop(sessions);
     }
     fn eligible(hwnd: isize) -> bool {
         unsafe {
@@ -491,6 +644,7 @@ mod win {
                 || pid == std::process::id()
                 || GetWindowLongW(hwnd, GWL_EXSTYLE) & 0x0800_0080 != 0
                 || GetWindow(hwnd, 4) != 0
+                || GetPropW(hwnd, virtual_property().as_ptr()) != 0
                 || alive(hwnd)
             {
                 return false;
@@ -610,7 +764,11 @@ mod win {
             target: None,
             radius: initial_radius,
             wheel_remainder: 0,
-            virtual_window: None,
+            virtual_windows: Vec::new(),
+            idle_timeout_secs: 60,
+            idle_mode: 1,
+            auto_window_mode: false,
+            idle_protected: false,
         });
         let Some(tray) = Tray::new() else {
             fail("无法创建 WinHole 托盘窗口。");
@@ -630,6 +788,11 @@ mod win {
             fail("无法启用 Ctrl+Q 组合快捷键。");
             return 1;
         }
+        let protection_timer = unsafe { SetTimer(0, 0, 250, 0) };
+        if protection_timer == 0 {
+            fail("无法启动窗口保护定时器。");
+            return 1;
+        }
         let mut msg = Msg::default();
         let result = loop {
             let result = unsafe { GetMessageW(&mut msg, 0, 0, 0) };
@@ -639,6 +802,7 @@ mod win {
             match msg.message {
                 WM_HOTKEY if msg.hwnd == 0 => handle_hotkey(msg.wparam),
                 WM_CHORD if msg.hwnd == 0 => handle_chord(msg.wparam),
+                WM_TIMER if msg.hwnd == 0 && msg.wparam == protection_timer => protection_tick(),
                 WM_TIMER if msg.hwnd == 0 => {
                     let timers = state()
                         .as_ref()
@@ -656,14 +820,23 @@ mod win {
                     unsafe { DispatchMessageW(&msg) };
                 }
             }
-            let status = state()
-                .as_ref()
-                .map(|s| (!s.fixed.is_empty(), s.virtual_window.is_some()));
-            if let Some((fixed, active)) = status {
-                tray.set_status(fixed, active);
+            let status = state().as_ref().map(|s| {
+                (
+                    !s.fixed.is_empty(),
+                    !s.virtual_windows.is_empty(),
+                    s.idle_timeout_secs,
+                    s.auto_window_mode,
+                    s.idle_mode,
+                )
+            });
+            if let Some((fixed, active, timeout, auto, idle_mode)) = status {
+                tray.set_status(fixed, active, timeout, auto, idle_mode);
             }
         };
-        unsafe { UnhookWindowsHookEx(keyboard) };
+        unsafe {
+            UnhookWindowsHookEx(keyboard);
+            KillTimer(0, protection_timer);
+        }
         close_frame();
         disable();
         clear_fixed();
@@ -728,17 +901,37 @@ mod win {
     pub(super) fn tray_action(action: Action) {
         match action {
             Action::ToggleVirtual => {
-                if state().as_ref().is_some_and(|s| s.virtual_window.is_some()) {
+                if state()
+                    .as_ref()
+                    .is_some_and(|s| !s.virtual_windows.is_empty())
+                {
                     close_frame();
-                } else if let Some(session) = start_virtual() {
+                } else if let Some(session) = start_virtual(0) {
                     if let Some(s) = state().as_mut() {
-                        s.virtual_window = Some(session);
+                        s.virtual_windows.push(session);
                     }
                 } else {
                     fail("无法创建虚拟窗口。");
                 }
             }
             Action::ClearPortals => clear_fixed(),
+            Action::ToggleAutoWindowMode => {
+                if let Some(s) = state().as_mut() {
+                    s.auto_window_mode = !s.auto_window_mode;
+                }
+            }
+            Action::SetIdleTimeout(seconds) => {
+                if let Some(s) = state().as_mut() {
+                    s.idle_timeout_secs = seconds;
+                    s.idle_protected = false;
+                }
+            }
+            Action::SetIdleMode(mode) => {
+                if let Some(s) = state().as_mut() {
+                    s.idle_mode = mode;
+                    s.idle_protected = false;
+                }
+            }
             Action::Exit => unsafe { PostQuitMessage(0) },
         }
     }
