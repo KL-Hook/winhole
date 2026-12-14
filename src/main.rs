@@ -1,4 +1,5 @@
-//! F1 切换整窗穿透，Shift+F1 切换跟随孔，滚轮调整半径。右键托盘图标开启虚拟窗口。
+//! Ctrl+Q 开一层跟随孔，加 1 开两层，再加 2 开三层；加 E 切换整窗穿透。
+//! 滚轮调整半径。右键托盘图标开启虚拟窗口。
 //! F4 在光标屏幕位置固定开孔，再按一次穿透下一层；Shift+F4 撤销最近一次。
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -19,7 +20,7 @@ mod tray;
 
 #[cfg(any(windows, test))]
 mod geometry {
-    const MAX_RADIUS: i32 = 8192;
+    pub(super) const MAX_RADIUS: i32 = 8192;
 
     #[cfg(windows)]
     #[repr(C)]
@@ -85,6 +86,7 @@ mod win {
     const RGN_AND: i32 = 1;
     const RGN_DIFF: i32 = 4;
     const GA_ROOT: u32 = 2;
+    const GW_OWNER: u32 = 4;
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_TOPMOST: i32 = 0x0000_0008;
     const WS_EX_LAYOUTRTL: i32 = 0x0040_0000;
@@ -125,6 +127,15 @@ mod win {
         extra: usize,
     }
 
+    #[repr(C)]
+    struct KeyboardHook {
+        vk: u32,
+        scan: u32,
+        flags: u32,
+        time: u32,
+        extra: usize,
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, vk: u32) -> i32;
@@ -132,6 +143,7 @@ mod win {
         fn GetMessageW(msg: *mut Msg, hwnd: isize, min: u32, max: u32) -> i32;
         fn DispatchMessageW(msg: *const Msg) -> isize;
         fn PostQuitMessage(exit_code: i32);
+        fn PostThreadMessageW(thread: u32, message: u32, wparam: usize, lparam: isize) -> i32;
         fn SetTimer(hwnd: isize, id: usize, elapse: u32, callback: usize) -> usize;
         fn KillTimer(hwnd: isize, id: usize) -> i32;
         fn SetWindowsHookExW(
@@ -144,6 +156,7 @@ mod win {
         fn CallNextHookEx(hook: isize, code: i32, wparam: usize, lparam: isize) -> isize;
         fn SetThreadDpiAwarenessContext(context: isize) -> isize;
         fn GetCursorPos(point: *mut Point) -> i32;
+        fn GetAsyncKeyState(key: i32) -> i16;
         fn WindowFromPoint(point: Point) -> isize;
         fn GetAncestor(hwnd: isize, flags: u32) -> isize;
         fn GetDesktopWindow() -> isize;
@@ -188,6 +201,7 @@ mod win {
     unsafe extern "system" {
         fn CreateMutexW(attributes: *const (), owned: i32, name: *const u16) -> isize;
         fn GetLastError() -> u32;
+        fn GetCurrentThreadId() -> u32;
         fn CloseHandle(handle: isize) -> i32;
         fn GetModuleHandleW(name: *const u16) -> isize;
     }
@@ -224,23 +238,30 @@ mod win {
         }
     }
 
-    #[derive(PartialEq, Eq)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
     struct RegionKey {
-        center: Point,
+        center: Option<Point>,
         width: i32,
         height: i32,
         radius: i32,
     }
 
-    struct Target {
+    struct FollowWindow {
         hwnd: isize,
         original: Option<Region>,
         backdrop: Backdrop,
+        last_region: Option<RegionKey>,
+    }
+
+    struct Target {
+        window: FollowWindow,
+        layers: Vec<FollowWindow>,
+        center: Option<Point>,
+        held: bool,
         added_styles: i32,
         raised: bool,
         timer: usize,
         hook: isize,
-        last_region: Option<RegionKey>,
     }
 
     #[derive(Clone, Copy)]
@@ -483,6 +504,78 @@ mod win {
         STATE.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    const MOD_SHIFT: u32 = 4;
+    const WH_KEYBOARD_LL: i32 = 13;
+    const WM_CHORD: u32 = 0x8001;
+    const VK_Q: u32 = 0x51;
+    const VK_CONTROL: i32 = 0x11;
+    const VK_CONTROL_LEFT: u32 = 0xa2;
+    const VK_CONTROL_RIGHT: u32 = 0xa3;
+    const KEY_UP: u32 = 0x80;
+    const CHORD_WHOLE: usize = 4;
+
+    #[derive(Default)]
+    struct Chord {
+        action: usize,
+        captured: u8,
+    }
+
+    thread_local! {
+        static CHORD: std::cell::RefCell<Chord> = std::cell::RefCell::new(Chord::default());
+    }
+
+    unsafe extern "system" fn keyboard_proc(code: i32, wparam: usize, lparam: isize) -> isize {
+        if code == 0 {
+            let key = unsafe { &*(lparam as *const KeyboardHook) };
+            let released = key.flags & KEY_UP != 0;
+            let bit = match key.vk {
+                VK_Q => 1,
+                0x31 => 2,
+                0x32 => 4,
+                0x45 => 8,
+                _ => 0,
+            };
+            let (consume, action) = CHORD.with(|chord| {
+                let mut chord = chord.borrow_mut();
+                if released {
+                    let consume = chord.captured & bit != 0;
+                    chord.captured &= !bit;
+                    let action = if (key.vk == VK_Q && consume)
+                        || matches!(key.vk, VK_CONTROL_LEFT | VK_CONTROL_RIGHT)
+                    {
+                        std::mem::take(&mut chord.action)
+                    } else {
+                        0
+                    };
+                    return (consume, action);
+                }
+                if chord.captured & bit != 0 {
+                    return (true, 0);
+                }
+                match key.vk {
+                    VK_Q if unsafe { GetAsyncKeyState(VK_CONTROL) } < 0 => chord.action = 1,
+                    0x31 if chord.action != 0 => chord.action = chord.action.max(2),
+                    0x32 if chord.action >= 2 => chord.action = chord.action.max(3),
+                    0x45 if chord.action != 0 => chord.action = CHORD_WHOLE,
+                    _ => return (false, 0),
+                }
+                chord.captured |= bit;
+                (true, 0)
+            });
+            if action != 0 {
+                // 在消息循环里修改窗口，不阻塞键盘钩子。
+                unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_CHORD, action, 0) };
+            }
+            if consume {
+                return 1;
+            }
+        }
+        unsafe { CallNextHookEx(0, code, wparam, lparam) }
+    }
+    const VK_F4: u32 = 0x73;
+    const VK_ESCAPE: u32 = 0x1b;
+    const VK_RETURN: i32 = 0x0d;
+
     pub(super) fn run() -> i32 {
         let name = wide("Local\\WinHole.SingleInstance");
         let instance = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
@@ -501,13 +594,21 @@ mod win {
                 SetThreadDpiAwarenessContext(-3);
             }
         }
+        let settings_dir =
+            std::env::var_os("APPDATA").map(|dir| std::path::PathBuf::from(dir).join("WinHole"));
+        let initial_radius = settings_dir
+            .as_ref()
+            .and_then(|dir| std::fs::read_to_string(dir.join("radius.txt")).ok())
+            .and_then(|text| text.trim().parse::<i32>().ok())
+            .filter(|r| (1..=super::geometry::MAX_RADIUS).contains(r))
+            .unwrap_or(RADIUS);
         *state() = Some(State {
             fixed: Vec::new(),
             fixed_timer: 0,
             portal_id: 0,
             exit_registered: false,
             target: None,
-            radius: RADIUS,
+            radius: initial_radius,
             wheel_remainder: 0,
             virtual_window: None,
         });
@@ -515,17 +616,19 @@ mod win {
             fail("无法创建 WinHole 托盘窗口。");
             return 1;
         };
-        let keys = [
-            (1, 0, 0x70),
-            (2, 4, 0x70),
-            (HOTKEY_PORTAL, 0, 0x73),
-            (HOTKEY_UNDO, 4, 0x73),
-        ];
+        let keys = [(HOTKEY_PORTAL, 0, VK_F4), (HOTKEY_UNDO, MOD_SHIFT, VK_F4)];
         for (id, mods, key) in keys {
             if !register(id, mods, key) {
-                fail("无法注册 F1、Shift+F1、F4 或 Shift+F4，请检查快捷键冲突。");
+                fail("无法注册快捷键，请检查按键是否被其他程序占用。");
                 return 1;
             }
+        }
+        let keyboard = unsafe {
+            SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, GetModuleHandleW(null()), 0)
+        };
+        if keyboard == 0 {
+            fail("无法启用 Ctrl+Q 组合快捷键。");
+            return 1;
         }
         let mut msg = Msg::default();
         let result = loop {
@@ -535,6 +638,7 @@ mod win {
             }
             match msg.message {
                 WM_HOTKEY if msg.hwnd == 0 => handle_hotkey(msg.wparam),
+                WM_CHORD if msg.hwnd == 0 => handle_chord(msg.wparam),
                 WM_TIMER if msg.hwnd == 0 => {
                     let timers = state()
                         .as_ref()
@@ -559,12 +663,21 @@ mod win {
                 tray.set_status(fixed, active);
             }
         };
+        unsafe { UnhookWindowsHookEx(keyboard) };
         close_frame();
         disable();
         clear_fixed();
         for (id, _, _) in keys {
             unsafe {
                 UnregisterHotKey(0, id as i32);
+            }
+        }
+        let radius = state().as_ref().map(|s| s.radius);
+        if let (Some(dir), Some(radius)) = (settings_dir, radius.filter(|&r| r != initial_radius)) {
+            if let Err(error) = std::fs::create_dir_all(&dir)
+                .and_then(|_| std::fs::write(dir.join("radius.txt"), radius.to_string()))
+            {
+                fail(&format!("无法保存孔洞大小：{error}"));
             }
         }
         i32::from(result < 0)
@@ -574,19 +687,37 @@ mod win {
         unsafe { RegisterHotKey(0, id as i32, modifiers | MOD_NOREPEAT, key) != 0 }
     }
 
+    fn handle_chord(action: usize) {
+        let was_whole = state()
+            .as_ref()
+            .is_some_and(|s| s.target.as_ref().is_some_and(|t| t.timer == 0));
+        disable();
+        if action == CHORD_WHOLE {
+            if !was_whole {
+                enable(true, 1);
+            }
+            return;
+        }
+        let mut depth = 0;
+        while depth < action {
+            enable(false, action - depth);
+            let current = state()
+                .as_ref()
+                .and_then(|s| s.target.as_ref())
+                .map_or(0, |t| 1 + t.layers.len());
+            if current <= depth {
+                break;
+            }
+            depth = current;
+        }
+    }
+
     fn handle_hotkey(id: usize) {
         match id {
-            1 | 2 => {
-                let active = state().as_ref().is_some_and(|s| s.target.is_some());
-                if active {
-                    disable();
-                } else {
-                    enable(id == 1);
-                }
-            }
             HOTKEY_EXIT => {
                 if state().as_ref().is_some_and(|s| s.exit_registered) {
-                    unsafe { PostQuitMessage(0) };
+                    disable();
+                    clear_fixed();
                 }
             }
             HOTKEY_PORTAL => add_portal(),
@@ -695,10 +826,18 @@ mod win {
         }
     }
 
-    fn enable(whole_window: bool) {
+    fn enable(whole_window: bool, remaining: usize) {
         unsafe {
             let mut point = Point::default();
-            if GetCursorPos(&mut point) == 0 {
+            if !whole_window && state().as_ref().is_some_and(|s| s.target.is_some()) {
+                if !refresh() {
+                    return;
+                }
+                let Some(center) = state().as_ref().and_then(|s| s.target.as_ref()?.center) else {
+                    return;
+                };
+                point = center;
+            } else if GetCursorPos(&mut point) == 0 {
                 return;
             }
             let child = WindowFromPoint(point);
@@ -716,10 +855,8 @@ mod win {
                 return;
             }
 
-            if state()
-                .as_ref()
-                .is_some_and(|s| s.fixed.iter().any(|w| w.hwnd == hwnd))
-            {
+            let extending = state().as_ref().is_some_and(|s| s.target.is_some());
+            if alive(hwnd) {
                 return;
             }
             let Some(original) = Region::new(CreateRectRgn(0, 0, 0, 0)) else {
@@ -739,20 +876,29 @@ mod win {
                 }
                 if let Some(s) = state().as_mut() {
                     s.target = Some(Target {
-                        hwnd,
-                        original,
-                        backdrop: Backdrop::default(),
+                        window: FollowWindow {
+                            hwnd,
+                            original,
+                            backdrop: Backdrop::default(),
+                            last_region: None,
+                        },
+                        layers: Vec::new(),
+                        center: None,
+                        held: false,
                         added_styles,
                         raised: false,
                         timer: 0,
                         hook: 0,
-                        last_region: None,
                     });
                 }
                 sync_exit_key();
                 return;
             }
-            let hook = SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, GetModuleHandleW(null()), 0);
+            let hook = if extending {
+                0
+            } else {
+                SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, GetModuleHandleW(null()), 0)
+            };
             let timer = if hook != 0 {
                 SetTimer(0, 0, TICK_MS, 0)
             } else {
@@ -762,17 +908,59 @@ mod win {
                 && (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST == 0)
                 && SetWindowPos(hwnd, -1, 0, 0, 0, 0, TOP_FLAGS) != 0;
             let backdrop = suspend_backdrop(hwnd, true);
-            if let Some(s) = state().as_mut() {
-                s.radius = RADIUS;
-                s.target = Some(Target {
-                    hwnd,
+            let mut owners = Vec::new();
+            let mut owner = GetWindow(hwnd, GW_OWNER);
+            while owners.len() + 1 < remaining
+                && (extending || timer != 0)
+                && owner != 0
+                && owner != hwnd
+            {
+                let mut owner_pid = 0;
+                if GetWindowThreadProcessId(owner, &mut owner_pid) == 0
+                    || owner_pid != pid
+                    || alive(owner)
+                {
+                    break;
+                }
+                let Some(original) = Region::new(CreateRectRgn(0, 0, 0, 0)) else {
+                    break;
+                };
+                let original = (GetWindowRgn(owner, original.0) != 0).then_some(original);
+                if SetPropW(owner, TARGET_PROPERTY.as_ptr(), std::process::id() as isize) == 0 {
+                    break;
+                }
+                owners.push(FollowWindow {
+                    hwnd: owner,
                     original,
-                    backdrop,
+                    backdrop: suspend_backdrop(owner, true),
+                    last_region: None,
+                });
+                owner = GetWindow(owner, GW_OWNER);
+            }
+            let window = FollowWindow {
+                hwnd,
+                original,
+                backdrop,
+                last_region: None,
+            };
+            if extending {
+                if let Some(t) = state().as_mut().and_then(|s| s.target.as_mut()) {
+                    t.layers.push(window);
+                    t.layers.extend(owners);
+                }
+                refresh();
+                return;
+            }
+            if let Some(s) = state().as_mut() {
+                s.target = Some(Target {
+                    window,
+                    layers: owners,
+                    center: None,
+                    held: false,
                     added_styles: 0,
                     raised,
                     timer,
                     hook,
-                    last_region: None,
                 });
             }
             if timer == 0 || !refresh() {
@@ -802,19 +990,23 @@ mod win {
             if t.hook != 0 {
                 UnhookWindowsHookEx(t.hook);
             }
-            if alive(t.hwnd) {
-                if t.last_region.is_some() {
-                    restore_region(t.hwnd, t.original);
+            for (index, window) in std::iter::once(t.window).chain(t.layers).enumerate() {
+                let hwnd = window.hwnd;
+                if !alive(hwnd) {
+                    continue;
                 }
-                if t.added_styles != 0 {
-                    remove_layer(t.hwnd, t.added_styles);
+                if window.last_region.is_some() {
+                    restore_region(hwnd, window.original);
                 }
-                restore_backdrop(t.hwnd, t.backdrop);
-                if alive(t.hwnd) && t.raised {
-                    SetWindowPos(t.hwnd, -2, 0, 0, 0, 0, TOP_FLAGS);
+                if index == 0 && t.added_styles != 0 {
+                    remove_layer(hwnd, t.added_styles);
                 }
-                if alive(t.hwnd) {
-                    RemovePropW(t.hwnd, TARGET_PROPERTY.as_ptr());
+                restore_backdrop(hwnd, window.backdrop);
+                if index == 0 && alive(hwnd) && t.raised {
+                    SetWindowPos(hwnd, -2, 0, 0, 0, 0, TOP_FLAGS);
+                }
+                if alive(hwnd) {
+                    RemovePropW(hwnd, TARGET_PROPERTY.as_ptr());
                 }
             }
         }
@@ -832,7 +1024,11 @@ mod win {
             return;
         }
         let registered = if active {
-            register(HOTKEY_EXIT, 0, 0x1b)
+            let registered = register(HOTKEY_EXIT, 0, VK_ESCAPE);
+            if !registered {
+                fail("无法注册恢复快捷键，可从托盘退出 WinHole 来恢复窗口。");
+            }
+            registered
         } else {
             unsafe { UnregisterHotKey(0, HOTKEY_EXIT as i32) };
             false
@@ -926,10 +1122,11 @@ mod win {
         } {
             return;
         }
-        if state()
-            .as_ref()
-            .is_some_and(|s| s.target.as_ref().is_some_and(|t| t.hwnd == hwnd))
-        {
+        if state().as_ref().is_some_and(|s| {
+            s.target
+                .as_ref()
+                .is_some_and(|t| t.window.hwnd == hwnd || t.layers.iter().any(|w| w.hwnd == hwnd))
+        }) {
             return;
         }
         let Some(rect) = window_rect(hwnd) else {
@@ -1064,29 +1261,69 @@ mod win {
     }
 
     fn refresh() -> bool {
-        let snapshot = state().as_ref().and_then(|s| {
-            s.target
-                .as_ref()
-                .map(|t| (t.hwnd, t.original.as_ref().map(|r| r.0), s.radius))
-        });
-        let Some((hwnd, original, radius)) = snapshot else {
+        let Some((primary, radius)) = state()
+            .as_ref()
+            .and_then(|s| s.target.as_ref().map(|t| (t.window.hwnd, s.radius)))
+        else {
             return false;
         };
-        if !alive(hwnd) {
+        if !alive(primary) {
             disable();
             return false;
         }
-        unsafe {
-            let mut rect = Rect::default();
-            if GetWindowRect(hwnd, &mut rect) == 0 {
+        let held = unsafe { GetAsyncKeyState(VK_RETURN) } < 0;
+        let mut point = Point::default();
+        if unsafe { GetCursorPos(&mut point) } == 0 {
+            return false;
+        }
+        let windows: Vec<_> = {
+            let mut guard = state();
+            let Some(t) = guard.as_mut().and_then(|s| s.target.as_mut()) else {
                 return false;
+            };
+            if held && t.held {
+                point = t.center.unwrap_or(point);
             }
+            t.held = held;
+            t.center = Some(point);
+            std::iter::once(&t.window)
+                .chain(&t.layers)
+                .map(|w| (w.hwnd, w.original.as_ref().map(|r| r.0), w.last_region))
+                .collect()
+        };
+        for (hwnd, original, previous) in windows {
+            let Some(key) = update_follow_window(hwnd, original, previous, point, radius) else {
+                if hwnd == primary {
+                    return false;
+                }
+                continue;
+            };
+            if previous != Some(key)
+                && let Some(t) = state().as_mut().and_then(|s| s.target.as_mut())
+                && let Some(window) = std::iter::once(&mut t.window)
+                    .chain(&mut t.layers)
+                    .find(|w| w.hwnd == hwnd)
+            {
+                window.last_region = Some(key);
+            }
+        }
+        true
+    }
+
+    fn update_follow_window(
+        hwnd: isize,
+        original: Option<isize>,
+        previous: Option<RegionKey>,
+        point: Point,
+        radius: i32,
+    ) -> Option<RegionKey> {
+        if !alive(hwnd) {
+            return None;
+        }
+        let rect = window_rect(hwnd)?;
+        unsafe {
             let width = rect.right - rect.left;
             let height = rect.bottom - rect.top;
-            let mut point = Point::default();
-            if GetCursorPos(&mut point) == 0 {
-                return false;
-            }
             let rtl = GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_LAYOUTRTL != 0;
             let (x, y) = super::geometry::screen_to_region(
                 point.x,
@@ -1095,47 +1332,36 @@ mod win {
                 rect.top,
                 rtl,
             );
-            let center = Point { x, y };
+            let center =
+                (x + radius > 0 && x - radius < width && y + radius > 0 && y - radius < height)
+                    .then_some(Point { x, y });
             let key = RegionKey {
                 center,
                 width,
                 height,
-                radius,
+                radius: center.map_or(0, |_| radius),
             };
-            if state()
-                .as_ref()
-                .and_then(|s| s.target.as_ref())
-                .and_then(|t| t.last_region.as_ref())
-                == Some(&key)
-            {
-                return true;
+            if previous == Some(key) {
+                return Some(key);
             }
-            let Some(shape) = Region::new(CreateEllipticRgn(
-                x - radius,
-                y - radius,
-                x + radius,
-                y + radius,
-            )) else {
-                return false;
-            };
-            let Some(region) = Region::new(CreateRectRgn(0, 0, width, height)) else {
-                return false;
-            };
+            let region = Region::new(CreateRectRgn(0, 0, width, height))?;
             if let Some(original) = original
                 && CombineRgn(region.0, region.0, original, RGN_AND) == 0
             {
-                return false;
+                return None;
             }
-            if CombineRgn(region.0, region.0, shape.0, RGN_DIFF) == 0
-                || !alive(hwnd)
-                || !region.apply(hwnd)
-            {
-                return false;
+            if let Some(Point { x, y }) = center {
+                let shape = Region::new(CreateEllipticRgn(
+                    x - radius,
+                    y - radius,
+                    x + radius,
+                    y + radius,
+                ))?;
+                if CombineRgn(region.0, region.0, shape.0, RGN_DIFF) == 0 {
+                    return None;
+                }
             }
-            if let Some(t) = state().as_mut().and_then(|s| s.target.as_mut()) {
-                t.last_region = Some(key);
-            }
-            true
+            (alive(hwnd) && region.apply(hwnd)).then_some(key)
         }
     }
 
