@@ -253,6 +253,7 @@ fn popup(hwnd: isize) -> Option<Action> {
     const MF_CHECKED: u32 = 0x08;
     const MF_GRAYED: u32 = 0x01;
     const MF_POPUP: u32 = 0x10;
+    const MF_RADIOCHECK: u32 = 0x0200;
     const MF_SEPARATOR: u32 = 0x0800;
     const TPM_RIGHTBUTTON: u32 = 0x02;
     const TPM_NONOTIFY: u32 = 0x80;
@@ -264,12 +265,10 @@ fn popup(hwnd: isize) -> Option<Action> {
             return None;
         }
         let status = GetWindowLongW(hwnd, STATUS);
-        let checked = |selected| if selected { MF_CHECKED } else { 0 };
         let menu = CreatePopupMenu();
-        let idle_menu = CreatePopupMenu();
         let timeout_menu = CreatePopupMenu();
-        if menu == 0 || idle_menu == 0 || timeout_menu == 0 {
-            for handle in [menu, idle_menu, timeout_menu] {
+        if menu == 0 || timeout_menu == 0 {
+            for handle in [menu, timeout_menu] {
                 if handle != 0 {
                     DestroyMenu(handle);
                 }
@@ -277,34 +276,34 @@ fn popup(hwnd: isize) -> Option<Action> {
             return None;
         }
 
+        let idle_mode = (status >> 5) & 3;
+        let timeout = (status >> 3) & 3;
+        let mark = |selected| if selected { MF_CHECKED } else { 0 };
+        let radio = |selected| MF_RADIOCHECK | mark(selected);
+
+        // 两个独立开关。
         AppendMenuW(
             menu,
-            checked(status & VIRTUAL != 0),
+            mark(status & VIRTUAL != 0),
             7,
-            wide("虚拟窗口（绑定下一个前台主窗口）").as_ptr(),
+            wide("虚拟窗口").as_ptr(),
         );
         AppendMenuW(
             menu,
-            checked(status & AUTO_WINDOW != 0),
+            mark(status & AUTO_WINDOW != 0),
             8,
-            wide("大屏自动虚拟化（超过 80%）").as_ptr(),
+            wide("大屏自动虚拟化（>80%）").as_ptr(),
         );
 
-        let idle_mode = (status >> 5) & 3;
-        for (id, mode, text) in [
-            (30, 0, "关闭"),
-            (31, 1, "仅大屏窗口（超过 80%）"),
-            (32, 2, "所有窗口"),
-        ] {
-            AppendMenuW(
-                idle_menu,
-                checked(idle_mode == mode),
-                id,
-                wide(text).as_ptr(),
-            );
+        // 无操作模式三选一，直接平铺。
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_GRAYED, 0, wide("无操作时").as_ptr());
+        for (id, mode, text) in [(30, 0, "关闭"), (31, 1, "仅大屏窗口"), (32, 2, "所有窗口")]
+        {
+            AppendMenuW(menu, radio(idle_mode == mode), id, wide(text).as_ptr());
         }
-        AppendMenuW(idle_menu, MF_SEPARATOR, 0, null());
-        let timeout = (status >> 3) & 3;
+
+        let timeout_index = (timeout & 3) as usize;
         for (id, index, text) in [
             (20, 0, "20 秒"),
             (21, 1, "40 秒"),
@@ -313,27 +312,17 @@ fn popup(hwnd: isize) -> Option<Action> {
         ] {
             AppendMenuW(
                 timeout_menu,
-                checked(timeout == index),
+                radio(timeout_index == index),
                 id,
                 wide(text).as_ptr(),
             );
         }
-        AppendMenuW(
-            idle_menu,
-            MF_POPUP,
-            timeout_menu as usize,
-            wide("计时时间").as_ptr(),
-        );
-        let mode_text = match idle_mode {
-            1 => "仅大屏窗口",
-            2 => "所有窗口",
-            _ => "关闭",
-        };
+        let time_text = ["20 秒", "40 秒", "1 分钟", "3 分钟"][timeout_index];
         AppendMenuW(
             menu,
-            MF_POPUP,
-            idle_menu as usize,
-            wide(&format!("无操作虚拟化（{mode_text}）")).as_ptr(),
+            MF_POPUP | if idle_mode == 0 { MF_GRAYED } else { 0 },
+            timeout_menu as usize,
+            wide(&format!("计时：{time_text}")).as_ptr(),
         );
 
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
